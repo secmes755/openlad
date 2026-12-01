@@ -61,3 +61,33 @@ def test_normal_table_still_chunks_atomically():
     rows = "\n".join(f"| {i} | {i * 2} |" for i in range(3))
     chunks = parser._chunk_by_structure(header + "\n" + rows, max_chunk_size=1600)
     assert len(chunks) == 1
+
+
+# --- an entity naming several documents reaches all of them -----------------
+
+def test_entity_coverage_adds_every_matching_document():
+    """An entity that names several documents must not resolve to just one.
+
+    Adding a single document per entity searches whichever one the catalog
+    happens to list first; when that one lacks the answer the question is
+    answered "not mentioned" while another matching document already holds it.
+    """
+    planner = QueryPlanner.__new__(QueryPlanner)
+    docs = [
+        {"id": "aaaa1111", "title": "A523 Brief", "filename": "A523_Brief.pdf"},
+        {"id": "bbbb2222", "title": "A523 User Manual", "filename": "A523_UM.pdf"},
+        {"id": "cccc3333", "title": "T527 Brief", "filename": "T527_Brief.pdf"},
+    ]
+    got = planner._ensure_entity_coverage("A523 的 GPIO 有哪几组", [], docs)
+    assert set(got) == {"aaaa1111", "bbbb2222"}
+
+
+def test_entity_coverage_leaves_covered_entities_alone():
+    """A candidate set that already holds one match is not expanded."""
+    planner = QueryPlanner.__new__(QueryPlanner)
+    docs = [
+        {"id": "aaaa1111", "title": "A523 Brief", "filename": "A523_Brief.pdf"},
+        {"id": "bbbb2222", "title": "A523 User Manual", "filename": "A523_UM.pdf"},
+    ]
+    got = planner._ensure_entity_coverage("A523 的 GPIO", ["aaaa1111"], docs)
+    assert got == ["aaaa1111"]
