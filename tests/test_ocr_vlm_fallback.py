@@ -16,7 +16,6 @@ from unittest.mock import Mock
 import pytest
 
 from core.config import settings
-from core.models.client import ModelClient
 
 
 def _real_pil_image():
