@@ -345,8 +345,17 @@ class TenantMetadataDB:
             return _doc_from_row(row) if row else None
 
     def get_document_by_hash(self, file_hash: str) -> dict | None:
+        # Only retrieval-ready documents count as duplicates. A row left in
+        # pending_meta (or any failed state) has no index behind it, so treating
+        # it as imported would make a transient ingest failure permanently
+        # poison that file: the retry would be reported as already imported and
+        # the new upload deleted.
         with self.get_connection() as conn:
-            row = conn.execute("SELECT * FROM documents WHERE file_hash = ?", (file_hash,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM documents WHERE file_hash = ? "
+                "AND status IN ('verified', 'degraded')",
+                (file_hash,)
+            ).fetchone()
             return _doc_from_row(row) if row else None
 
     def count_documents(self, status: str = None, industry_package_id: str = None,

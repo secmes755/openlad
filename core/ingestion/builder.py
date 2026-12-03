@@ -264,10 +264,30 @@ class DocumentIndexBuilder:
 
         # If auto_confirm, start building index immediately
         if auto_confirm:
-            return self.build_index(doc_id, parsed_doc, preprocessed_pages,
-                                    industry_hint, progress_callback,
-                                    file_hash=file_hash, tenant_id=tid,
-                                    title=title)
+            try:
+                return self.build_index(doc_id, parsed_doc, preprocessed_pages,
+                                        industry_hint, progress_callback,
+                                        file_hash=file_hash, tenant_id=tid,
+                                        title=title)
+            except Exception:
+                # The pending_meta row was created by this call, before any
+                # index was built. Leaving it (and its file_hash) behind makes a
+                # later upload of the same file look like a duplicate, so the
+                # API deletes the new upload and the file can never be retried.
+                # Roll the preliminary row back; the original exception is what
+                # the caller must see.
+                logger.exception(
+                    "Index build failed for doc %s; removing preliminary "
+                    "ingest row so the file can be retried", doc_id)
+                try:
+                    metadata_db.delete_document(doc_id)
+                except Exception:
+                    # Cleanup must never hide the ingest failure. Even if the
+                    # delete fails, dedup ignores pending_meta/failed states.
+                    logger.exception(
+                        "Failed to remove preliminary ingest row for doc %s",
+                        doc_id)
+                raise
 
         return result
 
@@ -593,6 +613,26 @@ class DocumentIndexBuilder:
                 f"Preprocessing failed for {len(preprocess_failures)} of "
                 f"{len(parsed_doc.pages)} page(s) of {parsed_doc.filename!r}: {detail}"
             )
+
+        # OCR failures are reported per page by the preprocessor but otherwise
+        # never leave it: an empty transcription would be stored silently. Merge
+        # them into the same content-warning channel parser uses for visual
+        # transcription losses, so the builder marks the document degraded.
+        ocr_warnings = []
+        for page in parsed_doc.pages:
+            result = page_results[page.page_num]
+            metrics = getattr(result, "quality_metrics", None) or {}
+            if metrics.get("ocr_unavailable"):
+                ocr_warnings.append(
+                    f"page {page.page_num}: OCR required but no OCR engine is "
+                    f"available; page text may be missing")
+            elif metrics.get("ocr_error"):
+                ocr_warnings.append(
+                    f"page {page.page_num}: OCR failed ({metrics['ocr_error']}); "
+                    f"page text may be missing or unverified")
+        if ocr_warnings:
+            parsed_doc.metadata.setdefault(
+                "visual_transcription_warnings", []).extend(ocr_warnings)
 
         return [page_results[page.page_num] for page in parsed_doc.pages]
 
