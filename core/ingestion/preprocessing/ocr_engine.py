@@ -3,16 +3,13 @@ V4 OCR Engine - Pluggable multi-engine architecture
 Load models on demand, release VRAM after processing
 Supports: Tesseract / Multimodal LLM (image description)
 """
-import base64
 import gc
 import logging
 import shutil
 from enum import Enum
-from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-import requests
 from PIL import Image
 
 logger = logging.getLogger(__name__)
@@ -213,51 +210,47 @@ class OCREngine:
             return "", [], {"error": str(e)}
 
     def _recognize_vlm(self, image_path: str, page_num: int) -> tuple[str, list[OCRResult], dict]:
-        """Recognize using VLM (9B multimodal model) - V4: fallback when Tesseract unavailable"""
+        """Recognize using a multimodal model - fallback when Tesseract is unavailable.
+
+        Goes through :class:`ModelClient` rather than posting to
+        ``settings.CHART_VLM_BASE_URL`` directly. The client owns the
+        endpoint, model and Authorization header, and is hot-reloaded when
+        the admin panel saves model settings; a direct ``requests.post``
+        kept using the old endpoint and could omit authentication entirely.
+        ``endpoint="auto"`` prefers the dedicated OCR endpoint when one is
+        configured and otherwise uses the main vision-capable LLM, the same
+        routing the rest of the ingestion pipeline follows.
+        """
         try:
-            # Load and encode image
-            img = Image.open(image_path).convert('RGB')
-            buffer = BytesIO()
-            img.save(buffer, format='PNG')
-            base64_image = base64.b64encode(buffer.getvalue()).decode('utf-8')
+            with Image.open(image_path) as img:
+                width, height = img.size
 
-            # Build vision API request
-            messages = [{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "Extract all text from this image. Preserve the layout and formatting as much as possible. Output only the extracted text, no explanations."},
-                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{base64_image}"}}
-                ]
-            }]
+            # Lazy import: OCR is optional and this module is imported by
+            # preprocessing paths that must not drag in the model stack.
+            from ...models import get_model_client
 
-            # Call VLM API via configured endpoint
-            # Lazy import from core.config (three levels up from
-            # core.ingestion.preprocessing) — keep it importable.
-            from ...config import settings
-            vlm_url = f"{settings.CHART_VLM_BASE_URL}/chat/completions"
-            response = requests.post(
-                vlm_url,
-                json={
-                    'model': settings.CHART_VLM_MODEL_NAME,
-                    'messages': messages,
-                    'max_tokens': 2000,
-                    'temperature': 0.0
-                },
-                timeout=60
+            prompt = (
+                "Extract all text from this image. Preserve the layout and "
+                "formatting as much as possible. Output only the extracted "
+                "text, no explanations."
             )
-
-            if response.status_code != 200:
-                logger.error(f"VLM OCR failed: HTTP {response.status_code}")
-                return "", [], {"error": f"VLM API error: {response.status_code}"}
-
-            result = response.json()
-            extracted_text = result['choices'][0]['message']['content'].strip()
+            extracted_text = get_model_client().generate_with_image(
+                prompt=prompt,
+                image_path=image_path,
+                endpoint="auto",
+                max_tokens=2000,
+                temperature=0.0,
+            )
+            extracted_text = (extracted_text or "").strip()
+            if not extracted_text:
+                logger.error("VLM OCR failed: configured endpoint returned no text")
+                return "", [], {"error": "VLM OCR returned no text"}
 
             # Create OCRResult
             ocr_result = OCRResult(
                 text=extracted_text,
                 confidence=0.85,  # VLM doesn't provide confidence, use reasonable default
-                bbox=[0, 0, img.width, img.height],
+                bbox=[0, 0, width, height],
                 page_num=page_num
             )
 

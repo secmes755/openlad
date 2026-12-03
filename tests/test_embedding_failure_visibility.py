@@ -36,6 +36,7 @@ except ImportError:
     _np.ndarray = type("ndarray", (), {})
     sys.modules.setdefault("numpy", _np)
 
+from core.config import settings  # noqa: E402
 from core.ingestion.builder import DocumentIndexBuilder  # noqa: E402
 from core.models.client import (  # noqa: E402
     EmbeddingError,
@@ -228,6 +229,32 @@ def test_partial_failure_summary_buckets_losses(monkeypatch, caplog):
     assert "stored 8" in msg and "LOST 2" in msg and "rejected=2" in msg
     # returned warnings feed document-level ingest_warnings / degraded status
     assert warnings == ["2/10 chunks not embedded (rejected=2)"]
+
+
+def test_chunk_cap_truncation_returns_content_warning(monkeypatch, caplog):
+    """Hitting max_chunks_per_doc drops the document tail before any FTS/vector
+    write. That tail is permanently unretrievable, so the cap must produce a
+    content warning and a degraded status — not a log line plus "verified"."""
+    monkeypatch.setitem(settings.EMBEDDING_CONFIG, "max_chunks_per_doc", 2)
+    b, metadata_db, vector_db = _make_builder(5, _ok_embeddings)
+
+    with caplog.at_level(logging.WARNING):
+        warnings = b._build_embeddings("doc1", [], "t1")
+
+    assert _chunks_stored(vector_db) == 2
+    assert _chunks_indexed(metadata_db) == 2
+    assert warnings, "truncation must append a content warning"
+    assert "truncated" in warnings[0].lower()
+    assert "3/5" in warnings[0], warnings[0]
+    assert "max_chunks_per_doc=2" in warnings[0]
+    assert any("truncated to 2" in r.getMessage()
+               for r in caplog.records if r.levelno == logging.WARNING)
+
+    content_warnings = b._collect_ingest_warnings(warnings, {}, [])
+    status, metadata = b._ingest_warning_metadata(content_warnings, [])
+    assert status == "degraded"
+    assert status != "verified"
+    assert metadata["ingest_warnings"] == warnings
 
 
 def test_full_success_returns_no_warnings(caplog):
