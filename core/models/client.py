@@ -12,6 +12,7 @@ from typing import Any
 import requests
 
 from ..config import settings
+from ..retrieval.truncation import tail_carries_output_contract, truncate_to_fit
 
 logger = logging.getLogger(__name__)
 
@@ -136,13 +137,15 @@ class ModelClient:
 
     def generate(self, prompt: str, system_prompt: str = None,
                  max_tokens: int = 2048, temperature: float = 0.7,
-                 json_mode: bool = False, json_array_mode: bool = False) -> str:
+                 json_mode: bool = False, json_array_mode: bool = False,
+                 keep_tail: bool | None = None) -> str:
         messages = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": prompt})
         return self._chat_completion(messages, max_tokens, temperature, json_mode,
-                                     json_array_mode=json_array_mode)
+                                     json_array_mode=json_array_mode,
+                                     keep_tail=keep_tail)
 
     @property
     def ocr_endpoint_available(self) -> bool:
@@ -310,11 +313,12 @@ class ModelClient:
                          temperature: float = 0.7, json_mode: bool = False,
                          json_array_mode: bool = False,
                          base_url: str | None = None, model: str | None = None,
-                         api_key: str | None = None) -> str:
+                         api_key: str | None = None,
+                         keep_tail: bool | None = None) -> str:
         """Text-only wrapper over :meth:`_chat_completion_result`."""
         return self._chat_completion_result(
             messages, max_tokens, temperature, json_mode, json_array_mode,
-            base_url, model, api_key).text
+            base_url, model, api_key, keep_tail=keep_tail).text
 
     @staticmethod
     def prompt_char_limit(max_tokens: int) -> int:
@@ -332,11 +336,24 @@ class ModelClient:
         return max(1000, int(available_tokens * cfg["token_to_char_ratio"])
                    - protocol_reserve)
 
+    @staticmethod
+    def _keep_tail_for(text: str, keep_tail: bool | None) -> bool:
+        """Resolve the caller's choice; auto-detect only when it was not given.
+
+        An explicit ``False`` must stay authoritative even when the text happens
+        to contain contract words, and an explicit ``True`` must not depend on
+        keyword matching (a pack can phrase its contract in its own words).
+        """
+        if keep_tail is not None:
+            return bool(keep_tail)
+        return tail_carries_output_contract(text)
+
     def _chat_completion_result(self, messages: list, max_tokens: int = 2048,
                                 temperature: float = 0.7, json_mode: bool = False,
                                 json_array_mode: bool = False,
                                 base_url: str | None = None, model: str | None = None,
-                                api_key: str | None = None) -> ChatResult:
+                                api_key: str | None = None,
+                                keep_tail: bool | None = None) -> ChatResult:
         """Perform a chat completion and return text plus its finish reason.
 
         The finish reason is carried on the returned :class:`ChatResult`
@@ -344,6 +361,12 @@ class ModelClient:
         singleton shared by every tenant, page thread and background task;
         a caller reading it back off ``self`` would get whichever call
         finished last.
+
+        ``keep_tail`` controls which end of the last message survives a prompt
+        budget cut. ``None`` (the default) keeps the head unless the message's
+        tail is recognisably an output contract; a caller that knows its prompt
+        ends with such a contract should pass ``True`` explicitly. Never pass
+        ``True`` for a prompt whose head carries the task or instructions.
         """
         # === Prompt length guard: prevent oversized prompts from crashing llama-server ===
         llm_max_tokens = settings.CONTEXT_CONFIG.get("llm_max_tokens", 131072)
@@ -373,9 +396,9 @@ class ModelClient:
             safe_len = max_prompt_chars - overhead
             if safe_len > 1000 and isinstance(messages[-1].get("content"), str):
                 old_len = len(messages[-1]["content"])
-                from ..retrieval.truncation import truncate_to_fit
                 messages[-1]["content"] = truncate_to_fit(
-                    messages[-1]["content"], safe_len)
+                    messages[-1]["content"], safe_len,
+                    keep_tail=self._keep_tail_for(messages[-1]["content"], keep_tail))
                 logger.critical(f"[MODEL] Truncated last message from {old_len} to {len(messages[-1]['content'])} chars")
             else:
                 logger.critical("[MODEL] Cannot safely truncate — overhead alone exceeds limit. Allowing request to proceed with CRITICAL warning.")
@@ -437,7 +460,13 @@ class ModelClient:
                         last_content = messages[-1].get("content", "") if messages else ""
                         if isinstance(last_content, str) and len(last_content) > 2000:
                             new_len = len(last_content) // 2
-                            messages[-1]["content"] = last_content[:new_len] + "\n\n[TRUNCATED — context size exceeded]"
+                            # Same head/tail decision as the budget guard: a
+                            # retry cut must not drop a trailing output
+                            # contract either. Going through the shared helper
+                            # also writes the canonical truncation marker.
+                            messages[-1]["content"] = truncate_to_fit(
+                                last_content, new_len,
+                                keep_tail=self._keep_tail_for(last_content, keep_tail))
                             payload["messages"] = messages
                             logger.warning(f"[MODEL] Context exceeded. Truncating last message {len(last_content)} → {new_len} chars, retrying...")
                             continue  # retry with truncated content
@@ -497,7 +526,8 @@ class ModelClient:
         return ChatResult(text="")
 
     def generate_json(self, prompt: str, system_prompt: str = None,
-                      max_tokens: int = 4096, temperature: float = 0.3) -> dict[str, Any]:
+                      max_tokens: int = 4096, temperature: float = 0.3,
+                      keep_tail: bool | None = None) -> dict[str, Any]:
         """Return the model's reply as a JSON object, or {} if it was not one.
 
         {} is also a legitimate model answer, so the two cases are distinguished
@@ -515,7 +545,8 @@ class ModelClient:
         existing callers that have been checked not to rely on that read.
         """
         self.last_json_error = None
-        result = self._generate_json_inner(prompt, system_prompt, max_tokens, temperature)
+        result = self._generate_json_inner(prompt, system_prompt, max_tokens,
+                                           temperature, keep_tail=keep_tail)
         if isinstance(result, list) and result and isinstance(result[0], dict):
             return result[0]
         if isinstance(result, dict):
@@ -530,7 +561,8 @@ class ModelClient:
 
     def generate_json_strict(self, prompt: str, system_prompt: str = None,
                              max_tokens: int = 4096,
-                             temperature: float = 0.3) -> tuple[dict[str, Any], str | None]:
+                             temperature: float = 0.3,
+                             keep_tail: bool | None = None) -> tuple[dict[str, Any], str | None]:
         """Return ``(data, error)`` for a JSON reply — the error as a value.
 
         ``generate_json`` cannot tell "the model answered {}" from "the reply
@@ -548,7 +580,8 @@ class ModelClient:
         New code should prefer this; ``generate_json`` is kept unchanged for
         existing callers.
         """
-        result = self._generate_json_inner(prompt, system_prompt, max_tokens, temperature)
+        result = self._generate_json_inner(prompt, system_prompt, max_tokens,
+                                           temperature, keep_tail=keep_tail)
         if isinstance(result, list) and result and isinstance(result[0], dict):
             return result[0], None
         if isinstance(result, dict):
@@ -564,7 +597,8 @@ class ModelClient:
 
     def _generate_json_inner(self, prompt: str, system_prompt: str = None,
                               max_tokens: int = 4096, temperature: float = 0.3,
-                              json_array_mode: bool = False) -> Any:
+                              json_array_mode: bool = False,
+                              keep_tail: bool | None = None) -> Any:
         import re
 
         def _try_parse(text: str) -> Any:
@@ -650,7 +684,8 @@ class ModelClient:
             return None
 
         result = self.generate(prompt, system_prompt, max_tokens, temperature,
-                              json_mode=True, json_array_mode=json_array_mode)
+                              json_mode=True, json_array_mode=json_array_mode,
+                              keep_tail=keep_tail)
         logger.info(f"[MODEL] generate_json raw len={len(result)}, preview={result[:200]!r}")
         parsed = _try_parse(result)
         if parsed is not None:

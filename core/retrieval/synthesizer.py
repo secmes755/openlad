@@ -171,7 +171,12 @@ class AnswerSynthesizer:
                     prompt,
                     system_prompt=lang_instruction,
                     temperature=0.1,
-                    max_tokens=synthesis_max_tokens
+                    max_tokens=synthesis_max_tokens,
+                    # This prompt ends with the language rule and then the
+                    # industry pack addon (answer rules / format constraints /
+                    # prohibited behaviours). Those are the output contract; a
+                    # head-first cut would silently drop them.
+                    keep_tail=True
                 )
                 raw_answer = raw_answer.strip()
                 if self._is_garbled(raw_answer):
@@ -339,7 +344,9 @@ Determine whether the specific conclusions in the answer are supported by origin
 Output only JSON."""
         try:
             result, json_error = self.model_client.generate_json_strict(
-                check_prompt, temperature=0, max_tokens=2048)
+                check_prompt, temperature=0, max_tokens=2048,
+                # The verdict schema and "Output only JSON" are the last block.
+                keep_tail=True)
             # An unparsable reply returns {} just like a genuine "{}" answer.
             # The error is returned alongside the data so the two are
             # distinguishable by the call's own result — reading a shared
@@ -562,7 +569,7 @@ Output only JSON."""
         # Fewer than two detected subjects cannot form a comparison table.
         if len(entities) < 2:
             logger.info(f"[SYNTHESIZER] Fewer than two subjects ({entities}), using normal answer")
-            raw_answer = self.model_client.generate(base_prompt, temperature=0, max_tokens=direct_max_tokens)
+            raw_answer = self.model_client.generate(base_prompt, temperature=0, max_tokens=direct_max_tokens, keep_tail=True)
             return self._post_process_answer(raw_answer.strip())
 
         entity_names = ", ".join(entities)
@@ -588,7 +595,10 @@ Output JSON:
 """
         try:
             # FIX: Use larger max_tokens to avoid JSON truncation
-            data = self.model_client.generate_json(json_prompt, temperature=0, max_tokens=8192)
+            # The JSON contract is before the document context here; the tail is
+            # evidence, so this one is deliberately head-first.
+            data = self.model_client.generate_json(
+                json_prompt, temperature=0, max_tokens=8192, keep_tail=False)
             if data and data.get("rows"):
                 return self._render_json_table(data)
             logger.warning(f"[SYNTHESIZER] JSON table data incomplete: {data.keys() if data else 'empty'}")
@@ -596,7 +606,7 @@ Output JSON:
             logger.warning(f"[SYNTHESIZER] JSON table generation failed: {e}")
 
         # Fallback: let LLM generate normal answer directly
-        raw_answer = self.model_client.generate(base_prompt, temperature=0, max_tokens=direct_max_tokens)
+        raw_answer = self.model_client.generate(base_prompt, temperature=0, max_tokens=direct_max_tokens, keep_tail=True)
         return self._post_process_answer(raw_answer.strip())
 
     def _render_json_table(self, data: dict) -> str:
@@ -772,7 +782,7 @@ Compute the rate the question asks for from exactly those figures. Show the arit
 {self._get_language_instruction(query)}"""
         try:
             retry = self.model_client.generate(
-                retry_prompt, temperature=0, max_tokens=1024)
+                retry_prompt, temperature=0, max_tokens=1024, keep_tail=False)
             retry = (retry or "").strip()
             if retry and not self._is_garbled(retry) and ("%" in retry or "％" in retry):
                 logger.info("[SYNTHESIZER] derived-figure retry produced a rate")
@@ -975,7 +985,11 @@ Extraction result:"""
             try:
                 cfg = settings.CONTEXT_CONFIG
                 map_max_tokens = cfg.get("synthesis_max_tokens", 4096)
-                result = self.model_client.generate(map_prompt, temperature=0, max_tokens=map_max_tokens)
+                result = self.model_client.generate(
+                    map_prompt, temperature=0, max_tokens=map_max_tokens,
+                    # The extraction instructions are at the head; the tail is
+                    # the document chunk, so keep the head.
+                    keep_tail=False)
                 result = result.strip()
                 if result and result != "None" and len(result) > 10:
                     extracted_parts.append(result)
@@ -1015,7 +1029,9 @@ Organized result:"""
                 try:
                     cfg = settings.CONTEXT_CONFIG
                     reduce_max_tokens = cfg.get("synthesis_max_tokens", 4096)
-                    reduced = self.model_client.generate(reduce_prompt, temperature=0, max_tokens=reduce_max_tokens)
+                    reduced = self.model_client.generate(
+                        reduce_prompt, temperature=0, max_tokens=reduce_max_tokens,
+                        keep_tail=False)
                     reduced = reduced.strip()
                     if reduced and len(reduced) > 50:
                         reduce_parts.append(reduced)
@@ -1041,7 +1057,9 @@ Organized result:"""
             try:
                 cfg = settings.CONTEXT_CONFIG
                 reduce_max_tokens = cfg.get("synthesis_max_tokens", 4096)
-                reduced = self.model_client.generate(reduce_prompt, temperature=0, max_tokens=reduce_max_tokens)
+                reduced = self.model_client.generate(
+                    reduce_prompt, temperature=0, max_tokens=reduce_max_tokens,
+                    keep_tail=False)
                 reduced = reduced.strip()
                 if reduced and len(reduced) > 50:
                     logger.info(f"[MAP-REDUCE] After Reduce: {len(reduced)} chars")
