@@ -2194,9 +2194,21 @@ embedded cleanly) — callers persist them as document-level ingest_warnings.
 
             # Step 3: truncate by total document chunk count
             if len(chunk_items) > MAX_CHUNKS_PER_DOC:
+                original_count = len(chunk_items)
+                dropped_count = original_count - MAX_CHUNKS_PER_DOC
                 logger.warning(
-                    f"[EMBED] Document {doc_id} original chunks={len(chunk_items)}, "
+                    f"[EMBED] Document {doc_id} original chunks={original_count}, "
                     f"truncated to {MAX_CHUNKS_PER_DOC}"
+                )
+                # Truncation happens before the FTS/vector writes, so the tail
+                # of the document is permanently unretrievable. That is lost
+                # content, not a routine cap: surface it through the same
+                # content-warning channel as skipped pages/chunks so the
+                # document is stored degraded instead of verified.
+                warnings.append(
+                    f"document truncated at max_chunks_per_doc={MAX_CHUNKS_PER_DOC}: "
+                    f"dropped {dropped_count}/{original_count} chunks; text beyond "
+                    f"chunk {MAX_CHUNKS_PER_DOC} is not indexed and cannot be retrieved"
                 )
                 chunk_items = chunk_items[:MAX_CHUNKS_PER_DOC]
 
