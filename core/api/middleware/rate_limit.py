@@ -175,6 +175,10 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
     async def dispatch(self, request: Request, call_next):
+        # CORS preflight is not a data request and must not consume a quota.
+        if request.method == "OPTIONS":
+            return await call_next(request)
+
         # Login endpoint: dual-track throttle (runs before TenantMiddleware, no tenant context)
         if request.url.path == "/api/v1/login" and request.method == "POST":
             return await self._handle_login_rate_limit(request, call_next)
