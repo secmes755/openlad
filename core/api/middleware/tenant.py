@@ -24,6 +24,12 @@ class TenantMiddleware(BaseHTTPMiddleware):
     """
 
     async def dispatch(self, request: Request, call_next):
+        # CORS preflight carries no Authorization header. Let it pass through
+        # untouched — no tenant context, no business response — so the browser
+        # can complete its preflight. Authentication for the actual request is
+        # still enforced below.
+        if request.method == "OPTIONS":
+            return await call_next(request)
         # Skip routes that don't require tenant
         path = request.url.path
         # Health check, root path, login — fully skip
