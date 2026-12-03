@@ -85,6 +85,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a page-image action; missing sources and failed renders return not-found
   instead of a blank image.
 
+## [0.5.2] - 2026-12-03
+
+### Fixed
+
+- **A scanned document is no longer filed as a verified empty one.** When OCR
+  was required but no engine was available, or the engine failed at run time,
+  page text came back empty while the document was still recorded as
+  `verified`; nothing consumed the `ocr_unavailable` flag, so the failure left
+  no warning and the document could never be found by any question. Those
+  failures now flow into the ingestion warning channel and land the document in
+  `degraded`.
+
+- **A failed ingestion no longer blocks that file forever.** The preliminary
+  row was written with its `file_hash` before the index was built, so any later
+  failure left the hash behind: a retry upload matched the dedup query, was
+  reported as already imported, and the new upload was deleted. The preliminary
+  row is now rolled back when the build fails, and dedup only matches documents
+  in a retrievable state (`verified` / `degraded`).
+
+- **Chunk-count truncation is reported instead of silent.** Documents above the
+  per-document chunk limit had their tail dropped before storage while staying
+  `verified`. The truncation now raises a content warning and degrades the
+  document.
+
+- **The OCR fallback honours the configured model endpoint.** It posted to
+  `CHART_VLM_BASE_URL` directly instead of going through `ModelClient`, so an
+  endpoint changed from the admin panel was ignored by that path.
+
+- **Cross-origin deployments work again.** CORS was registered inside the
+  tenant and rate-limit middleware, so a preflight request without a bearer
+  token was rejected and error responses carried no CORS headers. CORS is now
+  outermost, `OPTIONS` passes through unauthenticated (and returns no data),
+  and preflight requests no longer consume query quota.
+
+- **Truncation keeps a trailing output contract.** The oversized-prompt guard
+  cut the tail, which is where format contracts live, so an over-long prompt
+  could yield an unparseable answer read as a negative result. Callers whose
+  prompt ends in a contract now keep the tail, and the context-exceeded retry
+  goes through the same helper instead of slicing the string.
+
+- **Chinese recall is restored; n-gram generation is gated on searchability.**
+  Full-text generation no longer emits n-grams for text the index cannot
+  search, and the Chinese recall path that regressed is working again.
+
 ## [0.5.1] - 2026-11-16
 
 ### Fixed

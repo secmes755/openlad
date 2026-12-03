@@ -23,7 +23,7 @@ services:
   openlad:
     build:
       context: .
-    image: openlad:0.5.1
+    image: openlad:0.5.2
     container_name: openlad
     network_mode: host
     environment:
