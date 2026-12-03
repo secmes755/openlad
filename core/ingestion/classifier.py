@@ -105,21 +105,36 @@ class DocumentClassifier:
             classify_system = ingestion_prompts.get("classify_system", "")
             classify_user = ingestion_prompts.get("classify_user", "")
             if classify_system and classify_user:
-                logger.info(f"[CLASSIFY] Using industry plugin classification prompt: {plugin.manifest.id if hasattr(plugin, 'manifest') else 'unknown'}")
-                prompt = f"""{classify_system}
-
-{classify_user.format(filename=filename, content_sample=content_sample[:3000])}"""
-                # Industry plugin prompts typically include JSON format requirements; no additional generic format instructions appended
+                plugin_id = plugin.manifest.id if hasattr(plugin, 'manifest') else 'unknown'
+                logger.info(f"[CLASSIFY] Using industry plugin classification prompt: {plugin_id}")
+                # A pack's prompts are merged over the generic ones, so a template
+                # may ask for placeholders this call does not supply. Render
+                # defensively: a prompt that cannot be filled must degrade to the
+                # generic classifier, not abort an ingestion that has already
+                # spent its preprocessing.
                 try:
-                    result = self.model_client.generate_json(prompt, temperature=0.3, max_tokens=1024)
-                    if result and isinstance(result, dict):
-                        return self._normalize_classification(
-                            result.get("category_level1"),
-                            result.get("category_level2"),
-                            result.get("category_level3"),
-                            result.get("confidence", 0.5))
-                except Exception as e:
-                    logger.warning(f"[CLASSIFY] Industry plugin classification failed, falling back to generic classifier: {e}")
+                    user_prompt = classify_user.format(
+                        filename=filename, title=title,
+                        content_sample=content_sample[:3000])
+                except (KeyError, IndexError, ValueError) as exc:
+                    logger.warning(
+                        f"[CLASSIFY] Industry prompt for {plugin_id} could not be "
+                        f"rendered ({exc!r}); falling back to the generic classifier")
+                    user_prompt = None
+                # Industry plugin prompts typically include JSON format requirements; no additional generic format instructions appended
+                if user_prompt is not None:
+                    try:
+                        result = self.model_client.generate_json(
+                            f"{classify_system}\n\n{user_prompt}",
+                            temperature=0.3, max_tokens=1024)
+                        if result and isinstance(result, dict):
+                            return self._normalize_classification(
+                                result.get("category_level1"),
+                                result.get("category_level2"),
+                                result.get("category_level3"),
+                                result.get("confidence", 0.5))
+                    except Exception as e:
+                        logger.warning(f"[CLASSIFY] Industry plugin classification failed, falling back to generic classifier: {e}")
                 # On failure, continue with generic classifier
 
         # Generic classifier (auto mode or when no industry plugin specified)

@@ -7,7 +7,11 @@ pack shipped shared/taxonomy.yaml but never exposed it, the candidate list was
 built from taxonomy.yaml alone (so that pack was invisible), and the prompt
 forbade "Other" — leaving a financial category as the only usable answer.
 """
+from pathlib import Path
+from types import SimpleNamespace
+
 import pytest
+import yaml
 
 from core.ingestion.builder import _may_route_by_category
 from core.ingestion.classifier import DocumentClassifier
@@ -132,3 +136,55 @@ def test_inferred_category_may_only_route_when_classification_is_trustworthy():
     assert _may_route_by_category({**confident, "confidence": None}, []) is False
     assert _may_route_by_category({**confident, "confidence": "high"}, []) is False
     assert _may_route_by_category(confident, ["declared industry 'nope' matches no pack"]) is False
+
+
+# --- pack prompts are merged over the generic ones, so they may ask for more
+# --- placeholders than the caller supplies ------------------------------------
+
+class _StubIngestion:
+    def __init__(self, prompts):
+        self._prompts = prompts
+
+    def get_ingestion_prompts(self):
+        return self._prompts
+
+
+class _StubPack:
+    def __init__(self, prompts, pack_id="stub"):
+        self.ingestion = _StubIngestion(prompts)
+        self.manifest = SimpleNamespace(id=pack_id)
+
+
+def _generic_prompts() -> dict:
+    path = Path(__file__).resolve().parent.parent / "industries/generic/ingestion/prompts.yaml"
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def test_pack_classification_prompt_receives_the_title():
+    """The shipped generic template asks for {title}; a pack overlaying it inherits
+    that placeholder. Rendering it without title aborted the whole ingestion after
+    preprocessing had already run, so the classifier has to supply every value the
+    template names."""
+    answer = {"category_level1": "财务报告", "category_level2": "年度报告",
+              "category_level3": None, "confidence": 0.9}
+    classifier = _classifier(answer)
+
+    result = classifier.classify(
+        filename="2025_年度报告.pdf", title="贵州茅台2025",
+        content_sample="主要会计数据 ...", plugin=_StubPack(_generic_prompts()))
+
+    assert result["category_level1"] == "财务报告"
+
+
+def test_unrenderable_pack_prompt_falls_back_to_the_generic_classifier():
+    """A pack prompt naming a placeholder nobody supplies must not fail ingestion."""
+    answer = {"category_level1": "财务报告", "category_level2": "年度报告",
+              "category_level3": None, "confidence": 0.9}
+    classifier = _classifier(answer)
+    broken = {"classify_system": "system", "classify_user": "Title: {not_supplied}"}
+
+    result = classifier.classify(
+        filename="2025_年度报告.pdf", title="贵州茅台2025",
+        content_sample="主要会计数据 ...", plugin=_StubPack(broken))
+
+    assert result["category_level1"] == "财务报告"
