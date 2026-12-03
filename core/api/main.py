@@ -140,15 +140,6 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# CORS
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.CORS_ORIGINS,
-    allow_credentials=(settings.CORS_ORIGINS != ["*"]),
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
 # Register multi-tenant middleware
 from .middleware.tenant import TenantMiddleware
 
@@ -158,6 +149,18 @@ app.add_middleware(TenantMiddleware)
 from .middleware.rate_limit import RateLimitMiddleware
 
 app.add_middleware(RateLimitMiddleware)
+
+# CORS must be registered LAST: Starlette wraps middleware in reverse
+# registration order, so the last added middleware runs outermost. Keeping
+# CORS outermost makes every response — including 401/403/429 errors emitted
+# by the middlewares above — carry the CORS headers the browser needs.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.CORS_ORIGINS,
+    allow_credentials=(settings.CORS_ORIGINS != ["*"]),
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 # Register global exception handlers
 from fastapi.exceptions import HTTPException as FastAPIHTTPException

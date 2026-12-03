@@ -113,6 +113,9 @@ class DocumentPreprocessor:
                                f"running OCR fallback")
                     # Run OCR and compare
                     ocr_result = self._ocr_pipeline(page_image, page_num, PagePreprocessResult())
+                    if ocr_result.quality_metrics.get("ocr_error"):
+                        result.quality_metrics["ocr_error"] = (
+                            ocr_result.quality_metrics["ocr_error"])
                     chosen_text, text_source, meta = self.quality_checker.compare_and_decide(
                         direct_text, ocr_result.raw_text
                     )
@@ -173,9 +176,22 @@ class DocumentPreprocessor:
         ocr_input_path = self.images_dir / f"ocr_p{page_num}_{uniq}.png"
         corrected_image.save(ocr_input_path, "PNG")
 
-        full_text, ocr_results, metadata = self.ocr_engine.recognize(
-            str(ocr_input_path), page_num=page_num
-        )
+        try:
+            full_text, ocr_results, metadata = self.ocr_engine.recognize(
+                str(ocr_input_path), page_num=page_num
+            )
+        except Exception as e:
+            logger.error("Page %s: OCR engine raised: %s", page_num, e)
+            full_text, ocr_results, metadata = "", [], {
+                "error": f"OCR engine raised {type(e).__name__}: {e}"
+            }
+        if metadata.get("error"):
+            # The engine reports runtime failures (missing binary, Tesseract
+            # crash, VLM HTTP error) in-band with an empty text; carry that
+            # signal out so the builder can mark the document degraded instead
+            # of storing a hollow page as verified.
+            logger.warning("Page %s: OCR failed: %s", page_num, metadata["error"])
+            result.quality_metrics["ocr_error"] = str(metadata["error"])
 
         result.raw_text = full_text
         result.text_source = "ocr"
