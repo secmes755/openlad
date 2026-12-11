@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-11
+
+### Fixed
+
+- Skew detection no longer depends on the OpenCV version. `HoughLinesP`
+  returns `(N, 1, 4)` on 4.x and `(N, 4)` on 5.x; unpacking `line[0]` raised on
+  5.x and the caller read that as "no skew", so tilted pages were never
+  deskewed on a fresh install.
+
 ## [0.5.3] - 2026-12-11
 
 ### Changed
