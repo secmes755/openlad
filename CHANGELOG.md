@@ -30,8 +30,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   line; report-epoch and table-caption equivalence was verified against the
   previous implementation.
 
+- CI now runs the PDF/image ingestion tests (the minimal unit job skips them
+  by design) and the frontend asset check, so both paths have regression
+  protection.
+
 ### Fixed
 
+- An oversized upload reports 413 instead of an opaque 500: the cleanup path
+  re-unlinked a temp file the inner branch had already removed.
 - **A page that opens several sections is filed under the first one.** When a
   datasheet starts a new numbered section mid-page, the structure index took
   the last section at or before that page, overwriting the one the page
@@ -84,6 +90,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   atomic cache write. Non-PDF sources are marked as text-only and no longer show
   a page-image action; missing sources and failed renders return not-found
   instead of a blank image.
+
+### Security
+
+- `/capacity` and the tenant count in `/stats` require an admin; `/services/status`
+  no longer exposes the backend URL or last connection error to ordinary users.
+- A caller-supplied `session_id` is honoured only when the session belongs to
+  the caller; otherwise the turn starts a new session instead of writing into
+  that conversation.
+- Model endpoint URLs reject link-local and multicast targets (cloud metadata)
+  for both probe and save; `OPENLAD_MODEL_ENDPOINTS_PUBLIC_ONLY=1` extends that
+  to private addresses. Loopback and LAN endpoints remain usable.
+- Security response headers (CSP, X-Frame-Options, nosniff, Referrer-Policy)
+  are attached to every response, including 401/403/429.
+- The auth gateway matches an exact allow-list instead of URL suffixes, so a
+  path ending in `.json` no longer skips authentication.
+- Upload progress fails closed: a task row without a tenant owner is not
+  readable by every authenticated user.
 
 ## [0.5.2] - 2026-12-03
 

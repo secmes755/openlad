@@ -460,6 +460,10 @@ async def put_model_config(req: ModelConfigRequest):
         raise HTTPException(status_code=400, detail="No fields to update")
     try:
         view = model_config.update_model_settings(updates)
+    except ValueError as e:
+        # Endpoint URL rejected by the SSRF gate — a caller mistake, not a
+        # server fault, so it must not surface as a 500.
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to save: {e}")
     return {"success": True, "config": view}

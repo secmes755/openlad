@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import uuid
+from pathlib import Path
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 
@@ -177,7 +178,11 @@ async def upload_document(
                     )
                 chunk = await file.read(8192)
     except Exception:
-        os.unlink(tmp_path)
+        # HTTPException (413 / anything raised above) is an Exception subclass:
+        # the inner branch already unlinked the temp file, so an unconditional
+        # os.unlink() here raised FileNotFoundError and replaced the real 413
+        # with an opaque 500. missing_ok keeps the original error intact.
+        Path(tmp_path).unlink(missing_ok=True)
         raise
 
     # Reject empty files
@@ -274,8 +279,10 @@ async def get_upload_progress(task_id: str):
     if not task:
         raise HTTPException(status_code=404, detail="Task not found or expired")
 
-    # Prevent cross-tenant access to upload tasks
-    if task.get("tenant_id") and task["tenant_id"] != ctx.tenant_id:
+    # Prevent cross-tenant access to upload tasks. Fail closed: a row whose
+    # tenant_id is empty/NULL (legacy or partially written) is NOT readable by
+    # every authenticated user — an unknown owner is treated as "not yours".
+    if task.get("tenant_id") != ctx.tenant_id:
         raise HTTPException(status_code=403, detail="No permission to access this task")
     return {
         "task_id": task["task_id"],

@@ -45,7 +45,17 @@ class TenantMiddleware(BaseHTTPMiddleware):
         # Exception: /images/* serves tenant-owned ingestion images (page
         # renders / chart crops) and must ALWAYS go through authentication,
         # even though the files end in .png/.jpg.
-        if path.startswith("/static/") or (not path.startswith("/images/") and any(path.endswith(ext) for ext in (".js", ".css", ".png", ".jpg", ".svg", ".ico", ".woff2", ".html", ".json", ".txt", ".md"))):
+        #
+        # This is an exact allow-list, not a suffix rule. The previous version
+        # let anything ending in .json/.md/.txt through, which meant an API
+        # path such as /api/v1/documents/<uuid>.json skipped authentication
+        # entirely and relied on each handler re-checking ctx — a bypass of
+        # the gateway itself. Public paths are: the static bundle, the two
+        # page shells, and the two endpoints that must work before a key
+        # exists. /images/* stays authenticated (tenant-owned files).
+        if path.startswith("/static/") or path in (
+            "/", "/admin", "/api/v1/health", "/api/v1/login",
+        ):
             return await call_next(request)
         # /api/v1/industries is no longer public — requires authentication
         # (industry package listing is not sensitive data but stays behind auth)

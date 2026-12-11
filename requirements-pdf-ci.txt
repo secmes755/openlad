@@ -1,0 +1,11 @@
+# Focused PDF/image ingestion tests; keeps the default unit job lightweight.
+# These are the modules the parser falls back to when a document needs
+# watermark removal, page rendering or image correction — the paths that fail
+# silently (a document still ingests, just with the text layer cut).
+-r requirements-ci.txt
+pypdf
+pdfplumber
+pypdfium2
+pandas
+opencv-python-headless
+pymupdf

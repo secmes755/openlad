@@ -97,6 +97,73 @@ def public_view(resolved: dict) -> dict:
 
 _UPDATABLE = set(_FIELDS)
 
+# Model endpoints are fetched by the server with the configured API key, so a
+# URL must not be able to reach cloud metadata or other link-local services.
+# Loopback and LAN stay allowed: a llama-server on 127.0.0.1 or 192.168.x.x is
+# the normal deployment for this product. Set OPENLAD_MODEL_ENDPOINTS_PUBLIC_ONLY=1
+# on an internet-facing install to accept public hosts only.
+_PUBLIC_ONLY_ENV = "OPENLAD_MODEL_ENDPOINTS_PUBLIC_ONLY"
+
+
+def _public_only() -> bool:
+    return os.environ.get(_PUBLIC_ONLY_ENV, "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def _validate_endpoint_url(url: str) -> str | None:
+    """Return an error string when *url* must not be used as a model endpoint.
+
+    The server fetches this URL with the stored model API key attached and
+    echoes the first 200 characters of a failed response back to the caller —
+    without a target check that is both an SSRF primitive (cloud metadata at
+    169.254.169.254, link-local services) and a way to hand a stored secret to
+    a host of the caller's choosing.
+
+    Link-local, multicast, reserved and unspecified addresses are always
+    rejected. Loopback and RFC1918 stay allowed because the model server
+    normally runs beside OpenLAD or on the same LAN; PUBLIC_ONLY tightens that
+    for internet-facing installs. Resolution failures are not rejections — an
+    air-gapped box may legitimately use a name this host cannot resolve.
+    """
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return "URL must start with http:// or https://"
+    host = parsed.hostname
+    if not host:
+        return "URL must include a hostname"
+
+    import ipaddress
+    import socket
+
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except Exception as e:
+        logger.debug(f"[MODEL_CFG] cannot resolve {host} ({e}); skipping address check")
+        return None
+
+    public_only = _public_only()
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            continue
+        if ip.is_loopback:
+            continue
+        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+            return (
+                f"Endpoint host {host} resolves to {ip}, a link-local or "
+                "multicast address that is never a model endpoint."
+            )
+        if public_only and (ip.is_private or ip.is_reserved):
+            return (
+                f"Endpoint host {host} resolves to private address {ip}; "
+                f"{_PUBLIC_ONLY_ENV}=1 accepts public hosts only."
+            )
+    return None
+
 
 def update_model_settings(updates: dict) -> dict:
     """Persist provided fields (empty string clears -> falls back to env),
@@ -107,6 +174,13 @@ def update_model_settings(updates: dict) -> dict:
             clean[k] = v.strip()
         elif k in _UPDATABLE and v is None:
             clean[k] = ""
+    # Same gate as probe_endpoint: a URL must not be persistable just because
+    # it skipped the "test" button.
+    for k, v in clean.items():
+        if k.endswith("_url") and v:
+            err = _validate_endpoint_url(v)
+            if err:
+                raise ValueError(err)
     from ..db.system_db import get_system_db
     db = get_system_db()
     with _lock:
@@ -141,8 +215,9 @@ def probe_endpoint(url: str, api_key: str = "", timeout: float = 8.0) -> dict:
     registered under."""
     import requests
     url = (url or "").rstrip("/")
-    if not url.startswith(("http://", "https://")):
-        return {"ok": False, "error": "URL must start with http:// or https://"}
+    err = _validate_endpoint_url(url)
+    if err:
+        return {"ok": False, "error": err}
     headers = {}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"

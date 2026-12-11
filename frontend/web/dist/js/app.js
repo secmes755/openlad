@@ -1154,8 +1154,11 @@ function renderServiceStatus() {
             ? `<button class="status-fix-btn" onclick="fixService('${key}')" id="fix-btn-${key}">${__('misc.confirm')}</button>`
             : '';
 
+        // url / last_error are admin-only fields: /services/status omits them
+        // for ordinary users, so fall back to the plain status text instead of
+        // rendering "undefined" in the status bar.
         const meta = isExternal
-            ? (s.status === 'ok' ? s.url : (s.last_error || s.status))
+            ? (s.status === 'ok' ? (s.url || s.status) : (s.last_error || s.status))
             : (s.pid ? `PID:${s.pid}` : __('admin.docs.status.error'));
         const uptime = s.uptime_seconds
             ? ` ${formatUptime(s.uptime_seconds)}`

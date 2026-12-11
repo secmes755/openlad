@@ -49,3 +49,37 @@ jobs:
         run: pip install -r requirements-excel-ci.txt
       - name: Run real XLSX/XLS parser checks
         run: pytest -q tests/test_excel_merged_cells.py tests/test_delimited_ingestion.py tests/test_parse_failure_visibility.py
+
+  pdf:
+    # The PDF/image path is the one that fails silently: a document still
+    # ingests, just with the text layer cut by a watermark or a bad render.
+    # Those tests importorskip on modules deliberately left out of
+    # requirements-ci.txt, so without this job the whole path has no
+    # regression protection.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install PDF/image test dependencies
+        run: pip install -r requirements-pdf-ci.txt
+      - name: Run real PDF/image parser checks
+        run: >-
+          pytest -q
+          tests/test_pdf_watermark_removal.py
+          tests/test_image_corrector.py
+          tests/test_merged_cell_bounds.py
+          tests/test_page_render_fallback.py
+
+  frontend:
+    # The frontend ships as plain files (no build step), so nothing else
+    # verifies that the assets a page references actually exist.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Check frontend assets
+        run: python scripts/check_frontend_assets.py

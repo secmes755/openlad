@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 # Imported before load_dotenv(): the version constant reads no environment, and
 # importing it afterwards would add another E402 to the existing baseline.
 from ..version import __version__
+from .middleware.security_headers import SecurityHeadersMiddleware
 
 load_dotenv()
 
@@ -149,6 +150,11 @@ app.add_middleware(TenantMiddleware)
 from .middleware.rate_limit import RateLimitMiddleware
 
 app.add_middleware(RateLimitMiddleware)
+
+# Security headers sit inside CORS (registered below) so that every
+# response — including the 401/403/429 the auth middlewares emit — carries
+# them, while CORS stays outermost as the comment below requires.
+app.add_middleware(SecurityHeadersMiddleware)
 
 # CORS must be registered LAST: Starlette wraps middleware in reverse
 # registration order, so the last added middleware runs outermost. Keeping

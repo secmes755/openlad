@@ -75,7 +75,13 @@ async def health_check():
 
 @router.get("/capacity")
 async def capacity_info():
-    """Get system capacity information (hardware resources + max tenants)"""
+    """Get system capacity information (hardware resources + max tenants).
+
+    Admin only: the payload is host hardware topology (CPU/RAM/disk and the
+    derived tenant ceilings). It is operational data, not something an
+    ordinary account needs in order to query its own documents.
+    """
+    _require_admin()
     from ...services.resource_capacity import get_capacity_manager
     capacity_mgr = get_capacity_manager()
     return capacity_mgr.to_dict()
@@ -104,13 +110,17 @@ async def system_stats():
         except Exception as e:
             logger.warning(f"[STATS] Tenant statistics query failed: {e}")
 
-    return {
+    out = {
         "version": __version__,
         "industry_packages": len(registry.list_plugins()),
-        "tenants": len(tenant_mgr.list_tenants()),
         "total_documents": total_documents,
         "total_pages": total_pages,
     }
+    # The tenant count is deployment topology (how many customers share this
+    # instance), not a property of the caller's own data — admin only.
+    if ctx and ctx.user_role == "admin":
+        out["tenants"] = len(tenant_mgr.list_tenants())
+    return out
 
 
 # =============================================================================
@@ -127,8 +137,17 @@ def _require_admin():
 
 @router.get("/services/status")
 async def services_status():
-    """Get HTTP health status of external model services (any authenticated user)"""
+    """Get HTTP health status of external model services (any authenticated user).
+
+    Ordinary users get name + status only. The backend URL (often an intranet
+    address) and the last connection error (which can echo backend response
+    text) describe the deployment topology, so they are admin-only.
+    """
     from ...services.manager import get_service_manager
+    from ...tenant.context import get_tenant_context
+
+    ctx = get_tenant_context()
+    is_admin = bool(ctx and ctx.user_role == "admin")
 
     mgr = get_service_manager()
     statuses = mgr.get_status()
@@ -136,10 +155,9 @@ async def services_status():
         "services": {
             key: {
                 "name": s.name,
-                "url": s.url,
                 "status": s.status,
                 "http_status": s.http_status,
-                "last_error": s.last_error,
+                **({"url": s.url, "last_error": s.last_error} if is_admin else {}),
             }
             for key, s in statuses.items()
         },

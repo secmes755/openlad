@@ -51,8 +51,10 @@ YAML rules (vocabulary, entity aliases, query hints) loaded through the
 `RetrievalPlugin` hook at query and ingestion time. Packs are discovered from
 `industries/` plus any extra directories in `OPENLAD_INDUSTRIES_DIRS`.
 
-The repository ships one complete sample pack (Semiconductor) and three empty
-templates (Legal, Financial, Generic) — copy a template to build your own.
+The repository ships one always-on base pack (`generic`, pure YAML) plus two
+sample packs (`sample_semiconductor`, `sample_enterprise_report`). To build
+your own, copy `industries/sample_enterprise_report` and edit its manifest and
+rule files — there are no empty template packs in the tree.
 This layering keeps the core industry-neutral: generic mechanisms live in
 `core/`, domain vocabulary lives in packs.
 

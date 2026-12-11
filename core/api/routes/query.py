@@ -209,15 +209,45 @@ async def _run_engine_query(engine, ctx, req: QueryRequest, chat_history, progre
     return result, elapsed_ms
 
 
+def _session_is_owned(db, session_id: str, user_id: str) -> bool:
+    """Ownership check for a chat session — same rule as the read path
+    (GET /chat/sessions/{id}/messages).
+
+    Fails closed: a lookup error counts as "not owned" so a transient DB
+    problem can never turn into a write into somebody else's conversation.
+    """
+    try:
+        with db.get_connection() as conn:
+            row = conn.execute(
+                "SELECT id FROM chat_sessions WHERE id = ? AND user_id = ?",
+                (session_id, user_id)
+            ).fetchone()
+        return row is not None
+    except Exception as e:
+        logger.warning(f"[QUERY] session ownership check failed: {e}")
+        return False
+
+
 def _persist_query_result(ctx, req: QueryRequest, result: dict, elapsed_ms: int):
     """Persist the turn (auto-create session if needed + two messages) and
     audit-log it. Mutates result with session_id / auto_session_id."""
     from ...db.tenant_db import get_tenant_metadata_db
     db = get_tenant_metadata_db(ctx.tenant_id)
 
-    # Auto-create anonymous session (if no session_id provided)
+    # A caller-supplied session_id is only honoured when the session belongs to
+    # the caller. Every read path filters by user_id; without the same check
+    # here, anyone holding another user's session_id could inject messages that
+    # the victim's next turn would replay back into the LLM as history.
     session_id = req.session_id
-    if not session_id:
+    if session_id and not _session_is_owned(db, session_id, ctx.user_id):
+        logger.warning(
+            f"[QUERY] session {session_id[:8]} not owned by user, starting a new session instead"
+        )
+        session_id = None
+
+    # Auto-create anonymous session (if no usable session_id)
+    auto_created = not session_id
+    if auto_created:
         import uuid
         session_id = str(uuid.uuid4())
         db.create_chat_session(session_id, user_id=ctx.user_id, title=req.query[:20], industry=req.industry or "auto")
@@ -251,7 +281,7 @@ def _persist_query_result(ctx, req: QueryRequest, result: dict, elapsed_ms: int)
             answer_length=len(result.get("answer", "")),
             trace={
                 "session_id": session_id,
-                "auto_created": not req.session_id,
+                "auto_created": auto_created,
                 # What retrieval actually did (keywords, FTS/vector hits, merged
                 # top-k, branch). Collected request-scoped in the agentic
                 # retriever; None when the decomposed path answered instead.
