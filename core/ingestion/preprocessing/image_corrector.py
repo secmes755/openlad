@@ -135,7 +135,14 @@ class ImageCorrector:
 
             angles = []
             for line in lines:
-                x1, y1, x2, y2 = line[0]
+                # OpenCV 4.x returns (N, 1, 4) and 5.x returns (N, 4); flatten
+                # so the unpack does not depend on the installed version. A
+                # wrong unpack here raises, and the caller treats the exception
+                # as "no skew" — the page would then never be deskewed.
+                coords = np.ravel(line)
+                if coords.size != 4:
+                    continue
+                x1, y1, x2, y2 = (float(v) for v in coords)
                 if x2 - x1 != 0:
                     angle = np.degrees(np.arctan2(y2 - y1, x2 - x1))
                     # Only consider near-horizontal lines
