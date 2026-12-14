@@ -105,7 +105,14 @@ class AgenticRetriever:
         catalog = {"documents": []}
 
         with self.metadata_db.get_connection() as conn:
-            docs = conn.execute("SELECT id, title FROM documents").fetchall()
+            docs = conn.execute(
+                "SELECT id, title FROM documents "
+                "WHERE status IN ('verified', 'degraded')"
+            ).fetchall()
+            if not docs:
+                docs = conn.execute(
+                    "SELECT id, title FROM documents WHERE status = 'completed'"
+                ).fetchall()
 
             for doc in docs:
                 doc_info = {
@@ -114,14 +121,15 @@ class AgenticRetriever:
                     "chapters": []
                 }
 
-                # Fetch all chapters, but limit count to avoid exceeding context
-                # Prioritize first 10 pages (typically Features/Overview) and chapters with key terms
-                chapter_limit = settings.AGENTIC_CONFIG.get('catalog_chapter_limit', 40)
+                # Read all chapters first: a SQL LIMIT here keeps only the
+                # earliest N chapters, so priority chapters (Features/Overview)
+                # in a long document were discarded before they could be
+                # selected. The catalog budget/caps below bound the result.
                 chapters = conn.execute(
                     "SELECT section_title, start_page, end_page "
                     "FROM doc_structure_index WHERE doc_id = ? "
-                    "ORDER BY start_page LIMIT ?",
-                    (doc["id"], chapter_limit)
+                    "ORDER BY start_page",
+                    (doc["id"],)
                 ).fetchall()
 
                 # Prioritize key chapters (generic terms; industry-specific terms extended by industry packages)
@@ -138,12 +146,15 @@ class AgenticRetriever:
                     else:
                         other_chapters.append(ch)
 
-                # Keep priority chapters + others, max total
+                # Keep priority chapters + others, with the configured total
+                # cap applied after the per-group caps.
                 cfg = settings.AGENTIC_CONFIG
                 priority_max = cfg.get('catalog_priority_chapters_max', 20)
                 other_max = cfg.get('catalog_other_chapters_max', 10)
-                cfg.get('catalog_total_chapters_max', 30)
-                selected = priority_chapters[:priority_max] + other_chapters[:other_max]
+                total_max = cfg.get('catalog_total_chapters_max', 30)
+                total_max = min(total_max, cfg.get('catalog_chapter_limit', 40))
+                selected = (priority_chapters[:priority_max]
+                            + other_chapters[:other_max])[:total_max]
                 selected.sort(key=lambda x: x["start_page"])
 
                 for ch in selected:

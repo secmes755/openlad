@@ -684,6 +684,14 @@ class TenantMetadataDB:
         trigram_tokens = [t for t in tokens if len(t) >= 3 and not re.match(r'^\d+$', t)]
         # OpenLAD FIX: All 2-character words cannot be indexed by the trigram tokenizer; all need LIKE fallback
         bigram_tokens = [t for t in tokens if len(t) == 2]
+        # Pure numbers are excluded from the general trigram query to keep
+        # years/amounts from diluting mixed text queries. When the query has no
+        # text token at all (e.g. "2024" or "2024年"), however, dropping them
+        # left both channels empty and the numeric lookup silently returned
+        # nothing. Let numeric-only queries use the trigram channel.
+        if not trigram_tokens and not bigram_tokens:
+            trigram_tokens = [t for t in tokens
+                              if len(t) >= 3 and re.fullmatch(r'\d+', t)]
 
         all_results = []
         seen_chunk_ids = set()

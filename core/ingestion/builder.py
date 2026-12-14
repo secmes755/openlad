@@ -713,8 +713,12 @@ class DocumentIndexBuilder:
         from concurrent.futures import ThreadPoolExecutor, as_completed
         metadata_db, vector_db = self._get_dbs(tid)
 
-        # Clean up old data
+        # Clean up old data. Vector rows live in a second database keyed by
+        # page_id, so deleting metadata alone leaves stale embeddings behind
+        # whenever a document is re-indexed with the same doc_id.
         metadata_db.delete_document(doc_id)
+        if vector_db is not None and hasattr(vector_db, "delete_doc_vectors"):
+            vector_db.delete_doc_vectors(doc_id)
 
         # Industry package document subtype detection
         doc_subtype = None

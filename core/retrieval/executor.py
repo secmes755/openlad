@@ -958,45 +958,40 @@ Output only JSON, no explanation."""
         for idx in selected_indices:
             if idx < 0 or idx >= len(chapter_list):
                 continue
-            ch_info = chapter_list[idx]
-            # Find the corresponding full chapter data
-            # NOTE: first-match by title — when the same section_path spans
-            # multiple discontinuous segments (same title, different
-            # start_page), only the first segment's page range is used here.
-            for ch in chapters:
-                if ch.get("section_title") == ch_info["title"]:
-                    start_page = ch.get("start_page", 0)
-                    end_page = ch.get("end_page", start_page)
-                    section_title = ch.get("section_title", "")
-                    selected_chapters.append(section_title)
+            if idx >= len(chapters):
+                continue
+            ch = chapters[idx]
+            start_page = ch.get("start_page", 0)
+            end_page = ch.get("end_page", start_page)
+            section_title = ch.get("section_title", "")
+            selected_chapters.append(section_title)
 
-                    # Get all pages within the chapter range
-                    pages = self.metadata_db.get_document_pages(doc_id)
-                    chapter_pages = []
-                    for page in pages:
-                        pn = page.get("page_num", 0)
-                        if start_page <= pn <= end_page:
-                            chapter_pages.append(page)
+            # Get all pages within the chapter range
+            pages = self.metadata_db.get_document_pages(doc_id)
+            chapter_pages = []
+            for page in pages:
+                pn = page.get("page_num", 0)
+                if start_page <= pn <= end_page:
+                    chapter_pages.append(page)
 
-                    # Don't limit pages per chapter, let merger handle truncation
-                    # LLM already selected this chapter, indicating it considers the entire chapter relevant
-                    # Merger will intelligently truncate, preserving keyword paragraphs
+            # Don't limit pages per chapter, let merger handle truncation
+            # LLM already selected this chapter, indicating it considers the entire chapter relevant
+            # Merger will intelligently truncate, preserving keyword paragraphs
 
-                    for page in chapter_pages:
-                        pn = page.get("page_num", 0)
-                        results.append(SearchResult(
-                            doc_id=doc_id,
-                            page_id=page.get("id"),
-                            page_num=pn,
-                            score=10.0,  # LLM-selected chapters get high scores
-                            content=page.get("raw_text", ""),
-                            section_title=section_title,
-                            filename=doc.get("filename", ""),
-                            title=doc.get("title", ""),
-                            text_source=page.get("text_source", "direct_extract"),
-                            page_image_path=page.get("page_image_path")
-                        ))
-                    break
+            for page in chapter_pages:
+                pn = page.get("page_num", 0)
+                results.append(SearchResult(
+                    doc_id=doc_id,
+                    page_id=page.get("id"),
+                    page_num=pn,
+                    score=10.0,  # LLM-selected chapters get high scores
+                    content=page.get("raw_text", ""),
+                    section_title=section_title,
+                    filename=doc.get("filename", ""),
+                    title=doc.get("title", ""),
+                    text_source=page.get("text_source", "direct_extract"),
+                    page_image_path=page.get("page_image_path")
+                ))
 
         if not results:
             return self._fallback_to_fts(query, doc_id)
