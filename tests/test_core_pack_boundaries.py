@@ -2,7 +2,13 @@
 from pathlib import Path
 
 from core.config import settings
-from core.plugins import PluginRegistry, YAMLIndustryPlugin
+from core.plugins import (
+    PluginRegistry,
+    YAMLIndustryPlugin,
+    get_generic_ingestion_rules,
+    get_generic_keyword_patterns,
+    get_generic_retrieval_rules,
+)
 from core.retrieval.spec_facts import _merged_spec_terms
 
 
@@ -94,15 +100,21 @@ def test_table_and_planner_intent_vocabulary_come_from_packs():
 def test_language_grammar_is_pack_owned():
     """Core mechanisms must not reintroduce script-specific token grammars."""
     core = Path(__file__).resolve().parent.parent / 'core'
-    for directory in (core / 'ingestion', core / 'retrieval'):
-        for source in directory.rglob('*.py'):
-            text = source.read_text(encoding='utf-8')
-            assert '\\u4e00' not in text, source
-            assert '[一-鿿]' not in text, source
+    for source in core.rglob('*.py'):
+        text = source.read_text(encoding='utf-8')
+        assert '\\u4e00' not in text, source
+        assert '[一-鿿]' not in text, source
 
-    from core.plugins import get_generic_ingestion_rules, get_generic_keyword_patterns
     ingestion = get_generic_ingestion_rules()
     assert ingestion.get('numbered_heading_pattern')
     assert ingestion.get('spaced_character_run_pattern')
     assert ingestion.get('chapter_heading_reserved_pattern')
+    assert ingestion.get('classification_prompt_labels')
     assert get_generic_keyword_patterns()
+    retrieval = get_generic_retrieval_rules()
+    assert retrieval.get('fts')
+    assert retrieval.get('low_value_sections')
+    assert retrieval.get('agentic_catalog_key_terms')
+    assert retrieval.get('output_contract_patterns')
+    assert settings.CONTEXT_CONFIG.get('low_value_section_indicators') == []
+    assert settings.AGENTIC_CONFIG.get('catalog_key_terms') == []

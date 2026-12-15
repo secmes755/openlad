@@ -53,3 +53,188 @@ derived_rate_patterns:
 - rate
 - percentage
 - growth
+
+# Agentic retrieval workflow prompts. Core renders these templates with
+# string.Template; wording and document-type examples live here, not in core.
+agentic_librarian: |-
+  You are a librarian. Please carefully review all collection documents and answer the reader's question.
+
+  Collection document list:
+  $catalog_json
+
+  Reader question: "$query"$forced_selection
+
+  Important notes:
+  - Determine which document corresponds to a model, product or subject using the title and any identifiers it contains.
+  - Product datasheets and technical manuals contain specification parameters.
+  - User manuals contain usage and configuration guidance.
+  - Reference manuals contain detailed reference and programming information.
+
+  Please analyze:
+  1. What does the reader want?
+  2. Which documents might contain the answer?
+  3. Which chapters in each document are most relevant? Provide specific page numbers.
+
+  Output as JSON:
+  {
+      "intent": "Intent description",
+      "target_docs": [
+          {
+              "doc_id": "ID",
+              "title": "Title",
+              "reason": "Why selected",
+              "target_pages": [8, 9, 10]
+          }
+      ]
+  }
+agentic_forced_selection: |-
+
+  **Mandatory selection rule:**
+  The query explicitly mentions the following documents: $titles
+  These documents MUST be listed in target_docs!
+agentic_expand_keywords: |-
+  Query: $query
+
+  Document: $doc_title
+
+  Document chapter structure:
+  $chapters
+
+  From the chapter titles above, select 3-5 chapter title keywords most relevant to the query.
+  Only choose from existing chapter titles; do not generate new terms.
+
+  If the query involves specific features, prioritize parent chapters that usually contain detailed sub-feature parameters.
+
+  Output as JSON:
+  {"keywords": ["chapter title 1", "chapter title 2"]}
+agentic_extract: |-
+  Based on the following document content, extract every statement relevant to the question.
+
+  User question: $query
+
+  Document: $doc_title
+
+  Document content:
+  $pages_text
+
+  Preserve exact values, units, conditions, scope and relationships. Use only this document; when other subjects appear in the question, cover only the portions supported by this document.
+  If the document genuinely lacks relevant information, reply only with "No relevant information found".
+  Do not introduce constraints absent from the question. Content excluded by an invented constraint is not evidence that the document lacks the answer.
+  Respond entirely in the same language as the user's question. Never switch language because the document or these instructions use a different language.
+agentic_merge: |-
+  Based on the independent query results from each document below, answer the user's original question.
+
+  User's original question: $query
+
+  Results from each document:
+  $individual_answers
+
+  Answering rules:
+  1. Synthesize a complete, accurate answer and cite source document names.
+  2. For comparison questions, use a Markdown table.
+  3. Keep every value attached to its actual subject and document. Never fill a gap with another subject's data.
+  4. When a subject genuinely lacks a dimension, state that it is not mentioned; do not fabricate a value or infer a capability from another subject.
+  5. If all retrieved content genuinely lacks the answer, state that no relevant information was found. Do not guess or use external knowledge.
+  6. Cross-document synthesis is valid when every value remains traceable to its own source.
+  7. Label indirect evidence as indirect; do not turn silence into an explicit negative claim.
+  8. Never introduce constraints absent from the user's question.
+  Respond entirely in the same language as the user's question. Never switch language because the document or these instructions use a different language.
+
+planner_available_tools: |-
+  Available retrieval tools:
+
+  1. single_retrieve(query, doc_filter=None)
+     - Use for: simple, clear queries with a single target
+
+  2. decomposed_retrieve(sub_queries: list)
+     - Use for: multi-entity comparison, multi-period comparison, multi-condition queries
+
+  3. fulltext_retrieve(doc_ids: list, query=None)
+     - Use for: when you need to comprehensively understand a document's content
+
+  4. filtered_retrieve(query, entity_filters: list)
+     - Use for: ambiguous queries where you need to identify target documents first
+planner_coarse_filter: |-
+  You are a document filtering expert. Select the most relevant documents from the list below.
+
+  Current date: $today
+  User query: $query
+  Document list ($doc_count total):
+  $doc_list_text
+  $history_section
+  Filtering requirements:
+  - Pay attention to the short IDs in square brackets
+  - Select at most $coarse_topk documents
+  - Only when the user query contains an **explicit** time reference (a year, a date, a quarter, "last year", "recent N months", etc.) may you infer an absolute date range and output it as time_range
+  - **Never invent a time range the user did not state.** Vague words like "new / latest / recent product" without an explicit time bound are NOT time references — do not anchor them to the current date; output an empty time_range ({"start":"","end":"","label":""}). When in doubt, do not constrain by time.
+  - Strictly verify that candidate document time attributes fall within the range **only when a time_range was actually inferred from an explicit reference**
+  - Judge document relevance based on titles and filenames
+
+  Output JSON: {"analysis":"","candidate_short_ids":["shortID1",...],"reasoning":"","time_range":{"start":"YYYY-MM-DD","end":"YYYY-MM-DD","label":"time range description"}}
+planner_time_range_section: |-
+
+  ## User Query Time Range
+  - Range: $label ($start ~ $end)
+  - Today: $today
+  Note: Strictly filter documents according to this time range.
+planner_current_date_section: |-
+
+  ## Current date: $today
+planner_fine_plan: |-
+  You are a professional information retrieval planning expert. Based on the user query and candidate documents, formulate the optimal retrieval execution plan.
+
+  Current date: $today
+  $time_range_section
+  Candidate document details: $candidate_details
+  $history_section
+  $available_tools
+  User query: $query
+
+  Analysis and planning requirements:
+  1. Analyze the core needs of the user's question
+  2. Do NOT assume relationships between entities in the query and documents based on candidate documents
+  3. Strictly validate time ranges **only when the user query contains an explicit time reference (a year, a date, a quarter, "last year", "recent N months", etc.)**
+  4. Determine the question type (simple / multi-entity / multi-period / ambiguous / full context)
+  5. Comparison queries MUST use decomposed_retrieve
+  6. Sub-queries MUST use the same language as the original documents
+  7. **Never invent a time range or date constraint the user did not state.** Vague words like "new / latest / recent" without an explicit time bound are NOT time references — do not anchor them to the current date, and do not inject the current date or any invented time window into rewritten_query or step queries. Output an empty time_range in that case.
+
+  Output JSON:
+  {
+    "analysis":"Problem analysis",
+    "rewritten_query":"Optimized retrieval query",
+    "strategy":"single_retrieve/decomposed_retrieve/fulltext_retrieve/filtered_retrieve",
+    "steps":[{"tool":"tool name","query":"specific query text","doc_filter":["document ID or filename match"],"purpose":"purpose of this step"}],
+    "estimated_chars":$estimated_chars,
+    "reasoning":"Reason for choosing this strategy",
+    "time_range":{"start":"YYYY-MM-DD","end":"YYYY-MM-DD","label":"time range description"}
+  }
+planner_rewrite_history: |-
+  You are a conversation understanding assistant. Please rewrite the user's latest question into a **complete, standalone query** that does not depend on context.
+
+  Requirements:
+  - If the latest question contains pronouns, find the specific entity being referred to from the conversation history and replace the pronoun
+  - If the latest question is already complete, return the original question as-is without adding extra information
+  - Output only the rewritten query, no explanations
+
+  Conversation history:
+  $chat_history
+
+  User's latest question: $query
+
+  Rewritten query:
+router_intent: |-
+  You are a query intent analysis expert. Analyze the user query and output JSON.
+
+  Intent types: exact_lookup (look up specific model parameters) / feature_search (filter by criteria) / relation_query (cross-entity horizontal comparison) / macro_qa (summarize or overview data query) / version_compare (version/contract comparison) / cross_reference (cross-document reference)
+
+  Important: Time-series data comparisons such as "compared to last year" or "YoY growth" belong to macro_qa. Only use relation_query for horizontal comparisons involving two or more distinct entities.
+
+  JSON format: {"intent":"","target_entity_type":"","entities":[],"conditions":{},"requires_comparison":false,"compare_targets":[],"reference_marks":[]}
+engine_classify_query: |-
+  You are a query classification assistant. Classify the user query into one of two types:
+
+  - "deep_research": The query asks for comparison between multiple entities, enumeration of multiple items, or comprehensive analysis across multiple sources.
+  - "traditional": The query asks for a single fact, lookup, or simple answer from one document.
+
+  Output ONLY a JSON object: {"type": "deep_research"} or {"type": "traditional"}

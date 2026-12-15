@@ -17,6 +17,22 @@ from .truncation import MARKER, mark_truncated, truncate_to_fit
 logger = logging.getLogger(__name__)
 
 
+def _generic_low_value_keywords() -> list[str]:
+    """Return generic metadata-page indicators from the base pack.
+
+    Config still supports an explicit override/extension; the shipped word list
+    lives in the generic pack so core carries no language data.
+    """
+    from ..plugins import get_generic_retrieval_rules
+    keywords: list[str] = []
+    for rule in get_generic_retrieval_rules().get("low_value_sections", []) or []:
+        if isinstance(rule, dict):
+            keywords.extend(str(k) for k in (rule.get("keywords") or []) if str(k).strip())
+    keywords.extend(str(k) for k in settings.CONTEXT_CONFIG.get(
+        "low_value_section_indicators", []) or [] if str(k).strip())
+    return [k.lower() for k in keywords]
+
+
 class SearchResult:
     def __init__(self, doc_id: str, page_id: int = None,
                  page_num: int = None, score: float = 0.0,
@@ -85,6 +101,9 @@ class HierarchicalRetriever:
             from ..plugins import get_plugin_registry
             registry = get_plugin_registry()
             all_rules = {"low_value_sections": [], "spec_sections": [], "package_model_pages": []}
+            from ..plugins import get_generic_retrieval_rules
+            all_rules["low_value_sections"].extend(
+                get_generic_retrieval_rules().get("low_value_sections", []) or [])
             for pack_id in registry.list_plugins() if hasattr(registry, 'list_plugins') else []:
                 plugin = registry.get_plugin(pack_id)
                 if not plugin or not hasattr(plugin, 'retrieval'):
@@ -830,8 +849,8 @@ class HierarchicalRetriever:
                         section_title = (p.get("section_title", "") or "").lower()
                         raw_text = (p.get("raw_text", "") or "")[:200].lower()
 
-                        # Check generic low-value indicators from config
-                        generic_indicators = settings.CONTEXT_CONFIG.get("low_value_section_indicators", [])
+                        # Check generic low-value indicators (pack-owned; config override supported)
+                        generic_indicators = _generic_low_value_keywords()
                         is_low_value = any(ind in section_title or ind in raw_text for ind in generic_indicators)
 
                         # Check industry-specific low-value sections from rules
@@ -1635,9 +1654,8 @@ class SegmentMerger:
             for r in doc_results:
                 section_lower = (r.section_title or "").lower()
                 content_preview = (r.content or "")[:300].lower()
-                # V5.0: Use configurable low-value section indicators + industry package rules
-                # Generic indicators from config (cross-language document metadata pages)
-                generic_indicators = settings.CONTEXT_CONFIG.get("low_value_section_indicators", [])
+                # V5.0: Use generic pack indicators + config override + industry package rules
+                generic_indicators = _generic_low_value_keywords()
                 low_value_keywords = list(generic_indicators)
 
                 # Add industry-specific low-value sections from rules

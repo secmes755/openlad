@@ -7,6 +7,7 @@ from typing import Any
 
 from ..config import settings
 from ..db.tenant_db import get_tenant_metadata_db
+from ..plugins import render_pack_prompt
 from .agentic_retriever import AgenticRetriever
 from .decomposer import QueryDecomposer
 from .executor import RetrievalExecutor
@@ -77,12 +78,7 @@ class QueryEngine:
 
         Uses LLM for language-agnostic classification instead of hardcoded keywords.
         """
-        system_prompt = """You are a query classification assistant. Classify the user query into one of two types:
-
-- "deep_research": The query asks for comparison between multiple entities, enumeration of multiple items, or comprehensive analysis across multiple sources.
-- "traditional": The query asks for a single fact, lookup, or simple answer from one document.
-
-Output ONLY a JSON object: {"type": "deep_research"} or {"type": "traditional"}"""
+        system_prompt = render_pack_prompt("engine_classify_query")
 
         prompt = f"Query: {query}"
         # Use router's model_client (shared via get_model_client singleton)

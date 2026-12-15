@@ -7,12 +7,18 @@ import logging
 import re
 import sqlite3
 import struct
+from string import Template
 
 import numpy as np
 
 from ..config import settings
-from ..db.tenant_db import get_tenant_metadata_db
+from ..db.tenant_db import get_tenant_metadata_db, get_tenant_vector_db
 from ..models.client import get_model_client
+from ..plugins import (
+    get_generic_retrieval_prompts,
+    get_generic_retrieval_rules,
+    render_pack_message,
+)
 from .retrieval_trace import RetrievalTrace
 
 logger = logging.getLogger(__name__)
@@ -40,11 +46,23 @@ class AgenticRetriever:
         # Load configuration
         self.config = self._load_config(config_path)
 
-        # Load vector index
-        self.vec_index = self._load_vec_index()
+        # The vector index is searched through the vector store. Loading every
+        # chunk into Python is only a fallback when the SQLite vector extension
+        # is unavailable, so a large tenant does not pay an O(N) memory copy on
+        # every request.
+        self.vec_index = []
 
         # Build catalog
         self.catalog = self._build_catalog()
+
+    @staticmethod
+    def _render_pack_prompt(prompt_key: str, **values) -> str:
+        """Render a prompt template owned by the generic retrieval pack."""
+        template = get_generic_retrieval_prompts().get(prompt_key, "")
+        if not isinstance(template, str) or not template:
+            logger.warning(f"[AGENTIC] missing generic pack prompt: {prompt_key}")
+            return ""
+        return Template(template).safe_substitute(**values)
 
     @property
     def trace(self) -> RetrievalTrace:
@@ -132,10 +150,13 @@ class AgenticRetriever:
                     (doc["id"],)
                 ).fetchall()
 
-                # Prioritize key chapters (generic terms; industry-specific terms extended by industry packages)
-                # FIX: Load key terms from config instead of hardcoding
-                key_terms = settings.AGENTIC_CONFIG.get('catalog_key_terms',
-                    ['feature', 'overview', 'specification', 'introduction'])
+                # Prioritize key chapters using pack-owned terms; config values
+                # remain an optional extension for deployments.
+                key_terms = list(
+                    get_generic_retrieval_rules().get('agentic_catalog_key_terms', []) or []
+                )
+                key_terms.extend(settings.AGENTIC_CONFIG.get('catalog_key_terms', []) or [])
+                key_terms = [str(t).lower() for t in key_terms if str(t).strip()]
 
                 priority_chapters = []
                 other_chapters = []
@@ -206,21 +227,15 @@ class AgenticRetriever:
             # If structure unavailable, fall back to original query terms
             return [query]
 
-        prompt = f"""Query: {query}
-
-Document: {doc_title}
-
-Document chapter structure:
-{json.dumps(chapters[:settings.AGENTIC_CONFIG.get('expand_chapters_max', 20)], ensure_ascii=False)}
-
-From the chapter titles above, select 3-5 chapter title keywords most relevant to the query.
-Only choose from existing chapter titles; do not generate new terms.
-
-**Important**: If the query involves specific features (e.g., "video encoding", "camera interface"), prioritize **parent chapters** that contain those features (e.g., "Features", "Overview"), as these chapters typically contain detailed sub-feature parameters.
-
-Output as JSON:
-{{"keywords": ["chapter title 1", "chapter title 2"]}}
-"""
+        prompt = self._render_pack_prompt(
+            "agentic_expand_keywords",
+            query=query,
+            doc_title=doc_title,
+            chapters=json.dumps(
+                chapters[:settings.AGENTIC_CONFIG.get('expand_chapters_max', 20)],
+                ensure_ascii=False,
+            ),
+        )
 
         data = self.model_client.generate_json(prompt, max_tokens=1024, temperature=0)
 
@@ -253,7 +268,6 @@ Output as JSON:
             # Remove FTS special characters and parenthesized content
             kw = kw.replace('"', '').replace("'", "")
             # Remove parentheses and their content (e.g., "Video Codec (Neural Process Unit)" -> "Video Codec")
-            import re
             kw = re.sub(r'\s*\([^)]*\)', '', kw)
             # Keep only first N words to avoid excessive length
             word_limit = settings.AGENTIC_CONFIG.get('fts_keyword_word_limit', 3)
@@ -333,21 +347,61 @@ Output as JSON:
             logger.warning(f"[AGENTIC] page-number lookup failed: {exc}")
 
     def _semantic_search(self, query: str, doc_id: str = None, top_k: int = 10) -> list:
-        """Semantic search - returns chunk with full text"""
+        """Semantic search - returns chunks with full text.
+
+        Prefer the SQLite vector index so a large tenant is not copied into
+        Python on every request. Only when the vector extension is unavailable
+        do we fall back to an in-memory scan (loaded lazily, once per instance).
+        """
         query_emb = np.array(self.model_client.embed(query))
-
-        results = []
-        for chunk in self.vec_index:
-            if doc_id and chunk["doc_id"] != doc_id:
-                continue
-
-            score = np.dot(query_emb, chunk["embedding"]) / (
-                np.linalg.norm(query_emb) * np.linalg.norm(chunk["embedding"])
+        scored: list[tuple[float, dict]] = []
+        try:
+            vec_db = get_tenant_vector_db(self.tenant_id)
+            rows = vec_db.search_l2_chunks(
+                query_emb.tolist(),
+                limit=top_k,
+                doc_id_filter={doc_id} if doc_id else None,
+                min_score=0.0,
             )
-            results.append((score, chunk))
+            if rows:
+                conn = sqlite3.connect(vec_db.vec_db_path)
+                try:
+                    for row in rows:
+                        pid = row["page_id"]
+                        did = row["doc_id"]
+                        rec = conn.execute(
+                            "SELECT chunk_idx, chunk_text_preview, chunk_text "
+                            "FROM l2_chunks WHERE page_id = ? AND doc_id = ? "
+                            "ORDER BY chunk_idx LIMIT 1",
+                            (pid, did),
+                        ).fetchone()
+                        if not rec:
+                            continue
+                        scored.append((float(row["score"]), {
+                            "page_id": pid,
+                            "chunk_idx": rec[0],
+                            "doc_id": did,
+                            "embedding": query_emb,
+                            "preview": rec[1] or "",
+                            "chunk_text": rec[2] or "",
+                        }))
+                finally:
+                    conn.close()
+        except Exception as exc:
+            logger.warning(f"[AGENTIC] vector-store search failed, using fallback: {exc}")
 
-        results.sort(key=lambda x: x[0], reverse=True)
-        top = results[:top_k]
+        if not scored:
+            if not self.vec_index:
+                self.vec_index = self._load_vec_index()
+            for chunk in self.vec_index:
+                if doc_id and chunk["doc_id"] != doc_id:
+                    continue
+                norm = np.linalg.norm(query_emb) * np.linalg.norm(chunk["embedding"])
+                score = float(np.dot(query_emb, chunk["embedding"]) / norm) if norm else 0.0
+                scored.append((score, chunk))
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        top = scored[:top_k]
         self._attach_page_nums([chunk for _score, chunk in top])
         self.trace.record(
             "vector",
@@ -553,25 +607,22 @@ Output as JSON:
 
         pages_text = "\n\n".join(content_parts)
 
-        prompt = f"""Based on the following document content, extract every statement relevant to the question.
-
-User question: {query}
-
-Document: {doc_title}
-
-Document content:
-{pages_text}
-
-Preserve exact values, units, conditions, scope and relationships. Use only this document; when other subjects appear in the question, cover only the portions supported by this document.
-If the document genuinely lacks relevant information, reply only with "No relevant information found".
-Do not introduce constraints absent from the question. Content excluded by an invented constraint is not evidence that the document lacks the answer.
-Respond entirely in the same language as the user's question. Never switch language because the document or these instructions use a different language."""
+        prompt = self._render_pack_prompt(
+            "agentic_extract",
+            query=query,
+            doc_title=doc_title,
+            pages_text=pages_text,
+        )
 
         answer = self.model_client.generate(prompt, max_tokens=2000, temperature=0)
 
-        # Determine: as long as the answer doesn't explicitly say "not found" and has sufficient length, consider it as having an answer
-        min_len = settings.AGENTIC_CONFIG.get('answer_min_length', 100)
-        has_answer = "No relevant information found" not in answer and len(answer) > min_len
+        markers = get_generic_retrieval_rules().get("no_answer_markers", []) or []
+        answer_lower = (answer or "").lower()
+        has_answer = (
+            len(answer) > settings.AGENTIC_CONFIG.get('answer_min_length', 100)
+            and not any(str(marker).lower() in answer_lower
+                        for marker in markers if str(marker).strip())
+        )
 
         from ..ingestion.page_images import document_supports_page_images
         return {
@@ -641,53 +692,35 @@ Respond entirely in the same language as the user's question. Never switch langu
         mentioned_docs = []
         for doc in self.catalog.get("documents", []):
             title = doc.get("title", "")
-            model_match = re.search(r'([A-Z][A-Z0-9]+\d+[A-Z]?)', title)
-            if model_match:
-                model_name = model_match.group(1)
-                if model_name.lower() in query_lower:
-                    mentioned_docs.append(doc)
+            title_lower = title.lower()
+            # Avoid ASCII-only model-number regexes: any distinctive title
+            # token or the whole title named in the query identifies the doc.
+            matched = len(title) >= 3 and title_lower in query_lower
+            if not matched:
+                matched = any(
+                    len(part) >= 3 and part.lower() in query_lower
+                    for part in title.split()
+                )
+            if matched:
+                mentioned_docs.append(doc)
 
-        # Force-include hint
+        # Force-include hint (wording comes from the generic pack)
         forced_selection = ""
         if mentioned_docs:
-            forced_selection = "\n\n**Mandatory selection rule**:\n"
-            forced_selection += f"The query explicitly mentions the following models: {', '.join(d.get('title') for d in mentioned_docs)}\n"
-            forced_selection += "These documents MUST be listed in target_docs!"
+            forced_selection = self._render_pack_prompt(
+                "agentic_forced_selection",
+                titles=", ".join(d.get("title", "") for d in mentioned_docs),
+            )
 
         catalog_json = self._render_catalog(
             settings.AGENTIC_CONFIG.get('catalog_json_max', 4000))
 
-        analysis_prompt = f"""You are a librarian. Please carefully review all collection documents and answer the reader's question.
-
-Collection document list:
-{catalog_json}
-
-Reader question: "{query}"{forced_selection}
-
-Important notes:
-- Determine which product a document corresponds to based on model names and keywords in the document titles
-- "Datasheet / Technical Manual" type documents contain product technical specification parameters
-- "User Manual" type documents contain usage instructions and configuration guides
-- "Reference Manual" type documents contain detailed technical references and programming guides
-
-Please analyze:
-1. What does the reader want?
-2. Which documents might contain the answer?
-3. Which chapters in each document are most relevant? Provide specific page numbers.
-
-Output as JSON:
-{{
-    "intent": "Intent description",
-    "target_docs": [
-        {{
-            "doc_id": "ID",
-            "title": "Title",
-            "reason": "Why selected",
-            "target_pages": [8, 9, 10]
-        }}
-    ]
-}}
-"""
+        analysis_prompt = self._render_pack_prompt(
+            "agentic_librarian",
+            catalog_json=catalog_json,
+            query=query,
+            forced_selection=forced_selection,
+        )
 
         analysis = self.model_client.generate_json(analysis_prompt, max_tokens=2048, temperature=0)
 
@@ -711,52 +744,36 @@ Output as JSON:
 
         logger.info(f"[AGENTIC] Target documents: {[d.get('title') for d in target_docs]}")
 
-        # Step 2: Query each target document independently (like a single query)
-        # Group by product model to ensure at least one document per model is queried
-        from collections import defaultdict
-        doc_groups = defaultdict(list)  # model_name -> [doc_info, ...]
-
-        for doc_info in target_docs:
-            doc_title = doc_info.get("title", "")
-            model_match = re.search(r'([A-Z][A-Z0-9]+\d+[A-Z]?)', doc_title)
-            if model_match:
-                model_name = model_match.group(1)
-                doc_groups[model_name].append(doc_info)
-            else:
-                doc_groups["other"].append(doc_info)
-
+        # Step 2: Query each selected document independently. Every selected
+        # document is searched: grouping generic subjects into one bucket and
+        # stopping at the first answer dropped evidence from the other
+        # documents in a comparison.
         all_results = []
         all_sources = []
+        seen_doc_ids = set()
 
-        for model_name, docs in doc_groups.items():
-            model_found = False
+        for doc_info in target_docs:
+            doc_id = doc_info.get("doc_id")
+            if not doc_id or doc_id in seen_doc_ids:
+                continue
+            seen_doc_ids.add(doc_id)
+            doc_title = doc_info.get("title", "Unknown")
 
-            # Documents are already sorted by the LLM in Step 1; query in order
-            for doc_info in docs:
-                doc_id = doc_info.get("doc_id")
-                doc_title = doc_info.get("title", "Unknown")
+            logger.info(f"[AGENTIC] Independent query: {doc_title}")
+            result = self._query_single_document(query, doc_id, doc_title)
 
-                logger.info(f"[AGENTIC] Independent query: {doc_title}")
-                result = self._query_single_document(query, doc_id, doc_title)
-
-                if result.get("has_answer"):
-                    all_results.append({
-                        "doc_title": doc_title,
-                        "answer": result["answer"]
-                    })
-                    all_sources.extend(result.get("sources", []))
-                    logger.info(f"[AGENTIC] {doc_title} - answer found")
-                    model_found = True
-                    break  # Answer found for this product, skip remaining documents
-                else:
-                    logger.info(f"[AGENTIC] {doc_title} - no answer found")
-
-            if not model_found and model_name != "other":
-                logger.warning(f"[AGENTIC] {model_name} - no answer found in any document")
+            if result.get("has_answer"):
+                all_results.append({
+                    "doc_title": doc_title,
+                    "answer": result["answer"]
+                })
+                all_sources.extend(result.get("sources", []))
+                logger.info(f"[AGENTIC] {doc_title} - answer found")
+            else:
+                logger.info(f"[AGENTIC] {doc_title} - no answer found")
 
         # Step 3: Merge results + original question → final answer
         if not all_results:
-            from ..plugins import render_pack_message
             no_result = render_pack_message('no_result', query)
             return {
                 "query": query,
@@ -774,23 +791,11 @@ Output as JSON:
             for r in all_results
         ])
 
-        summary_prompt = f"""Based on the independent query results from each document below, answer the user's original question.
-
-User's original question: {query}
-
-Results from each document:
-{individual_answers}
-
-Answering rules:
-1. Synthesize a complete, accurate answer and cite source document names.
-2. For comparison questions, use a Markdown table.
-3. Keep every value attached to its actual subject and document. Never fill a gap with another subject's data.
-4. When a subject genuinely lacks a dimension, state that it is not mentioned; do not fabricate a value or infer a capability from another subject.
-5. If all retrieved content genuinely lacks the answer, state that no relevant information was found. Do not guess or use external knowledge.
-6. Cross-document synthesis is valid when every value remains traceable to its own source.
-7. Label indirect evidence as indirect; do not turn silence into an explicit negative claim.
-8. Never introduce constraints absent from the user's question.
-Respond entirely in the same language as the user's question. Never switch language because the document or these instructions use a different language."""
+        summary_prompt = self._render_pack_prompt(
+            "agentic_merge",
+            query=query,
+            individual_answers=individual_answers,
+        )
 
         answer = self.model_client.generate(summary_prompt, max_tokens=settings.AGENTIC_CONFIG.get('summary_max_tokens', 4000), temperature=0)
 

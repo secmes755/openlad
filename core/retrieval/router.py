@@ -8,6 +8,7 @@ from typing import Any
 
 from ..config import settings
 from ..models.client import get_model_client
+from ..plugins import render_pack_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -78,13 +79,7 @@ class IntentRouter:
         return self._llm_based_route(query)
 
     def _llm_based_route(self, query: str) -> QueryPlan:
-        system_prompt = """You are a query intent analysis expert. Analyze the user query and output JSON.
-
-Intent types: exact_lookup (look up specific model parameters) / feature_search (filter by criteria) / relation_query (cross-entity horizontal comparison) / macro_qa (summarize or overview data query) / version_compare (version/contract comparison) / cross_reference (cross-document reference)
-
-Important: Time-series data comparisons such as "compared to last year" or "YoY growth" belong to macro_qa. Only use relation_query for horizontal comparisons involving two or more distinct entities.
-
-JSON format: {"intent":"","target_entity_type":"","entities":[],"conditions":{},"requires_comparison":false,"compare_targets":[],"reference_marks":[]}"""
+        system_prompt = render_pack_prompt("router_intent")
         try:
             result = self.model_client.generate_json(f"User query: {query}\n\nPlease output JSON.", system_prompt=system_prompt, max_tokens=1024, temperature=0.2)
             intent_str = result.get("intent", "macro_qa")

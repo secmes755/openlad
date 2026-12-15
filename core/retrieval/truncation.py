@@ -23,10 +23,9 @@ MARKER = "[TRUNCATED]"
 #
 # keep_tail=True is correct only when the *last* block of the text is a request
 # about the reply itself: its output format, JSON schema, required field list,
-# language of the answer, or a prompt pack's answer/format constraints. Those
-# blocks are conventionally appended last, so cutting them silently changes the
-# request; the model then answers in the wrong shape and the caller reads that
-# as "no result".
+# answer language, or a prompt pack's answer/format constraints. Those blocks are
+# conventionally appended last, so cutting them silently changes the request; the
+# model then answers in the wrong shape and the caller reads that as "no result".
 #
 # It is wrong to keep the tail as a blanket policy. The head usually carries the
 # task, the system instruction and the evidence being reasoned over. Cutting
@@ -34,42 +33,8 @@ MARKER = "[TRUNCATED]"
 # model can no longer see. Plain document/context truncation stays head-first.
 # Callers that know their prompt ends with a contract pass keep_tail=True; the
 # model client uses ``tail_carries_output_contract`` only to recognise the
-# conventional shapes it cannot be told about explicitly.
-_TAIL_CONTRACT_PATTERNS = (
-    # "Output JSON:", "Return only a JSON object", "Respond with a Markdown
-    # table", "Answer format:" — verb and the kind of reply on one line.
-    re.compile(
-        r"\b(?:output|return|respond|reply|answer|response)\b[^\n]{0,80}"
-        r"\b(?:json|schema|format|contract|fields?|keys?|table|markdown)\b",
-        re.IGNORECASE,
-    ),
-    # A format/schema noun phrase such as "JSON schema", "response format",
-    # "format constraints", "output contract".
-    re.compile(
-        r"\b(?:json|response|output|format|answer)\s*"
-        r"(?:format|schema|contract|constraints?|rules?)\b",
-        re.IGNORECASE,
-    ),
-    # "Format: JSON", "Response: table", "JSON only" — the shorthand forms.
-    re.compile(
-        r"\b(?:format|schema|output|response)\s*[:：]\s*"
-        r"(?:json|array|object|table|markdown)\b",
-        re.IGNORECASE,
-    ),
-    re.compile(r"\bjson\s+only\b", re.IGNORECASE),
-    # Prompt-pack section headers: 【Industry Format Constraints】,
-    # 【Industry Answer Rules】, ... Constraints on how to answer belong to the
-    # request, not to the evidence.
-    re.compile(r"【[^】]*(?:格式|约束|规则|要求)[^】]*】"),
-    # Chinese contract phrasings: 只输出 JSON / 返回格式 / 字段清单 ...
-    re.compile(r"(?:只|仅)[^\n]{0,8}(?:输出|返回|回复)"),
-    re.compile(
-        r"(?:输出|返回)[^\n]{0,8}(?:格式|要求|契约|约束|字段|JSON|json)"),
-    re.compile(r"(?:格式|字段|输出)[^\n]{0,8}(?:要求|清单|约束|契约)"),
-    # A bare "Output:" / "Response:" followed by a JSON-shaped literal.
-    re.compile(
-        r"(?im)^\s*(?:output|response|reply|answer)\s*[:：]\s*[\[{]"),
-)
+# conventional shapes it cannot be told about explicitly. The regex shapes are
+# pack data (generic retrieval ``output_contract_patterns``); core only matches.
 _TAIL_CONTRACT_WINDOW = 4000
 
 
@@ -77,14 +42,24 @@ def tail_carries_output_contract(text: str, window: int = _TAIL_CONTRACT_WINDOW)
     """Whether the end of ``text`` asks for a particular reply shape.
 
     This is a conservative detector for the conventional contract shapes listed
-    in ``_TAIL_CONTRACT_PATTERNS``. It is not permission to keep every tail: a
+    in the generic retrieval pack. It is not permission to keep every tail: a
     caller that knows its own prompt layout should say ``keep_tail=True``
     explicitly instead of relying on keyword sniffing.
     """
     if not text:
         return False
     tail = text[-window:] if window > 0 else text
-    return any(pattern.search(tail) for pattern in _TAIL_CONTRACT_PATTERNS)
+    from ..plugins import get_generic_retrieval_rules
+    patterns = get_generic_retrieval_rules().get("output_contract_patterns", [])
+    for raw in patterns or []:
+        if not isinstance(raw, str) or not raw:
+            continue
+        try:
+            if re.search(raw, tail):
+                return True
+        except re.error:
+            continue
+    return False
 
 
 # Markers written by other layers (or by earlier versions) that also mean "this

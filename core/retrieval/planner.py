@@ -12,6 +12,7 @@ from typing import Any
 from ..config import REPORT_EPOCH_SCOPING_ENABLED, settings
 from ..db.tenant_db import get_tenant_metadata_db
 from ..models.client import get_model_client
+from ..plugins import render_pack_prompt
 from ..text_keywords import extract_keywords
 
 logger = logging.getLogger(__name__)
@@ -154,22 +155,6 @@ class QueryPlanner:
     PRONOUN_QUERY_LENGTH = settings.PLANNER_CONFIG.get("pronoun_query_length_threshold", 15)
     SHORT_QUERY_LENGTH = settings.PLANNER_CONFIG.get("short_query_length_threshold", 10)
 
-    AVAILABLE_TOOLS = """
-Available retrieval tools:
-
-1. single_retrieve(query, doc_filter=None)
-   - Use for: simple, clear queries with a single target
-
-2. decomposed_retrieve(sub_queries: list)
-   - Use for: multi-entity comparison, multi-period comparison, multi-condition queries
-
-3. fulltext_retrieve(doc_ids: list, query=None)
-   - Use for: when you need to comprehensively understand a document's content
-
-4. filtered_retrieve(query, entity_filters: list)
-   - Use for: ambiguous queries where you need to identify target documents first
-"""
-
     def __init__(self, tenant_id: str = None):
         self.model_client = get_model_client()
         self.metadata_db = get_tenant_metadata_db(tenant_id)
@@ -308,22 +293,15 @@ Available retrieval tools:
                     display = f"file: {fname_clean[:self.TITLE_DISPLAY_MAX]}"
             doc_list_lines.append(f"  [{short_id}] {display[:self.DISPLAY_STRING_MAX]}")
         doc_list_text = "\n".join(doc_list_lines)
-        prompt = f"""You are a document filtering expert. Select the most relevant documents from the list below.
-
-Current date: {today}
-User query: {query}
-Document list ({len(all_docs)} total):
-{doc_list_text}
-{history_section}
-Filtering requirements:
-- Pay attention to the short IDs in square brackets
-- Select at most {self.COARSE_TOPK} documents
-- Only when the user query contains an **explicit** time reference (a year, a date, a quarter, "last year", "recent N months", etc.) may you infer an absolute date range and output it as time_range
-- **Never invent a time range the user did not state.** Vague words like "new / latest / recent product" without an explicit time bound are NOT time references — do not anchor them to the current date; output an empty time_range ({{"start":"","end":"","label":""}}). When in doubt, do not constrain by time.
-- Strictly verify that candidate document time attributes fall within the range **only when a time_range was actually inferred from an explicit reference**
-- Judge document relevance based on titles and filenames
-
-Output JSON: {{"analysis":"","candidate_short_ids":["shortID1",...],"reasoning":"","time_range":{{"start":"YYYY-MM-DD","end":"YYYY-MM-DD","label":"time range description"}}}}"""
+        prompt = render_pack_prompt(
+            "planner_coarse_filter",
+            today=today,
+            query=query,
+            doc_count=len(all_docs),
+            doc_list_text=doc_list_text,
+            history_section=history_section,
+            coarse_topk=self.COARSE_TOPK,
+        )
         try:
             result, json_error = self.model_client.generate_json_strict(
                 prompt, temperature=0.0, max_tokens=2048)
@@ -492,42 +470,22 @@ Output JSON: {{"analysis":"","candidate_short_ids":["shortID1",...],"reasoning":
         tr_label = time_range.get('label', '') if time_range else ''
         tr_start = time_range.get('start', '') if time_range else ''
         tr_end = time_range.get('end', '') if time_range else ''
-        time_range_section = f"""
-## User Query Time Range
-- Range: {tr_label} ({tr_start} ~ {tr_end})
-- Today: {today}
-Note: Strictly filter documents according to this time range.""" if tr_start else f"""
-## Current date: {today}"""
+        time_range_section = render_pack_prompt(
+            "planner_time_range_section", label=tr_label, start=tr_start,
+            end=tr_end, today=today) if tr_start else render_pack_prompt(
+            "planner_current_date_section", today=today)
         # corpus_overview not available; assemble candidate details from metadata_db directly
         candidate_details = self._build_candidate_details(candidate_ids)
-        prompt = f"""You are a professional information retrieval planning expert. Based on the user query and candidate documents, formulate the optimal retrieval execution plan.
-
-Current date: {today}
-{time_range_section}
-Candidate document details: {candidate_details}
-{history_section}
-{self.AVAILABLE_TOOLS}
-User query: {query}
-
-Analysis and planning requirements:
-1. Analyze the core needs of the user's question
-2. Do NOT assume relationships between entities in the query and documents based on candidate documents
-3. Strictly validate time ranges **only when the user query contains an explicit time reference (a year, a date, a quarter, "last year", "recent N months", etc.)**
-4. Determine the question type (simple / multi-entity / multi-period / ambiguous / full context)
-5. Comparison queries (containing "compare", "difference", "vs", etc.) MUST use decomposed_retrieve
-6. Sub-queries MUST use the same language as the original documents (Chinese documents → Chinese queries, English documents → English queries)
-7. **Never invent a time range or date constraint the user did not state.** Vague words like "new / latest / recent" without an explicit time bound are NOT time references — do not anchor them to the current date, and do not inject the current date or any invented time window into rewritten_query or step queries. Output an empty time_range in that case.
-
-Output JSON:
-{{
-  "analysis":"Problem analysis",
-  "rewritten_query":"Optimized retrieval query",
-  "strategy":"single_retrieve/decomposed_retrieve/fulltext_retrieve/filtered_retrieve",
-  "steps":[{{"tool":"tool name","query":"specific query text","doc_filter":["document ID or filename match"],"purpose":"purpose of this step"}}],
-  "estimated_chars":{self.ESTIMATED_CHARS_PROMPT},
-  "reasoning":"Reason for choosing this strategy",
-  "time_range":{{"start":"YYYY-MM-DD","end":"YYYY-MM-DD","label":"time range description"}}
-}}"""
+        prompt = render_pack_prompt(
+            "planner_fine_plan",
+            today=today,
+            time_range_section=time_range_section,
+            candidate_details=candidate_details,
+            history_section=history_section,
+            available_tools=render_pack_prompt("planner_available_tools"),
+            query=query,
+            estimated_chars=self.ESTIMATED_CHARS_PROMPT,
+        )
         try:
             result = self.model_client.generate_json(prompt, temperature=0.0, max_tokens=2048)
             return self._validate_plan(result, query)
@@ -662,19 +620,11 @@ Output JSON:
         if not has_pronoun and len(query) >= self.SHORT_QUERY_LENGTH:
             return query
 
-        prompt = f"""You are a conversation understanding assistant. Please rewrite the user's latest question into a **complete, standalone query** that does not depend on context.
-
-Requirements:
-- If the latest question contains pronouns (it, this, that, the former, etc.), you MUST find the **specific entity name** being referred to from the conversation history and replace the pronoun
-- If the latest question is already complete (no references), return the original question as-is without adding extra information
-- Output only the rewritten query, no explanations
-
-Conversation history:
-{chat_history}
-
-User's latest question: {query}
-
-Rewritten query:"""
+        prompt = render_pack_prompt(
+            "planner_rewrite_history",
+            chat_history=chat_history,
+            query=query,
+        )
         try:
             # temperature 0: the rewrite decides which pages are retrieved, so a
             # stochastic rewrite made the same question return different answers

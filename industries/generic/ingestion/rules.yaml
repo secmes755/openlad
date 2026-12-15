@@ -17,6 +17,17 @@ unknown_labels:
   - 未知
   - 未分类
   - 无
+classification_prompt_labels:
+  title: 'Document classification taxonomy:'
+  description: 'Description:'
+  subcategory: 'Subcategory:'
+  sub_subcategory: 'Sub-subcategory:'
+  typical_examples: 'Typical examples:'
+  also_accepts: 'Also accepts:'
+  fallback_level1: 'General Documents'
+  fallback_level2: 'Report, Manual, Contract, Paper, Announcement, Other'
+  fallback_subcategory: 'Company/institution name or specific topic (extracted from document content)'
+  not_fit_instruction: 'If the document does not fit any category above, do NOT pick the closest one: return empty strings for all three levels and a confidence below 0.5.'
 
 # High-frequency function words used only to detect garbled text. Language
 # lists are declared here so core carries no single-language dictionary.

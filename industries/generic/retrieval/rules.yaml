@@ -89,8 +89,6 @@ evidence_anchor_patterns: []
 # 本版刻意留空（见文件头说明）
 query_expansion:
   keywords: []
-low_value_sections: []
-spec_sections: []
 # Token shapes are language data, not core retrieval policy. Core applies these
 # expressions and deduplicates the matches; it carries no script-specific ranges.
 keyword_patterns:
@@ -101,6 +99,45 @@ short_doc_filter_pattern: '^[\u4e00-\u9fff]{2}$'
 search_ngram_rules:
   - pattern: '[\u4e00-\u9fff]{4,}'
     sizes: [3, 4]
+    trigger_pattern: '^[\u4e00-\u9fff]{5,}$'
+# FTS tokenisation grammar. Core implements the splitting mechanisms; the token
+# shapes and language-specific breakup points are data here.
+fts:
+  strip_pattern: '[^\w\s]'
+  word_break_rules:
+    - pattern: '([\u4e00-\u9fff])([A-Za-z0-9])'
+      replacement: '\1 \2'
+    - pattern: '([A-Za-z0-9])([\u4e00-\u9fff])'
+      replacement: '\1 \2'
+  token_split_rules:
+    - pattern: '^[\u4e00-\u9fff]{3,}$'
+      size: 2
+
+low_value_sections:
+  - keywords:
+      - copyright
+      - revision history
+      - table of content
+      - figure index
+      - table index
+      - warranty disclaimer
+      - acknowledgment
+      - preface
+      - foreword
+      - page visual analysis
+agentic_catalog_key_terms: [feature, overview, specification, introduction]
+# Output-contract shapes recognised when a prompt must be cut; patterns are
+# content, so core carries only the matching mechanism.
+output_contract_patterns:
+  - '(?i)\b(?:output|return|respond|reply|answer|response)\b[^\n]{0,80}\b(?:json|schema|format|contract|fields?|keys?|table|markdown)\b'
+  - '(?i)\b(?:json|response|output|format|answer)\s*(?:format|schema|contract|constraints?|rules?)\b'
+  - '(?i)\b(?:format|schema|output|response)\s*[:：]\s*(?:json|array|object|table|markdown)\b'
+  - '(?i)\bjson\s+only\b'
+  - '【[^】]*(?:格式|约束|规则|要求)[^】]*】'
+  - '(?:只|仅)[^\n]{0,8}(?:输出|返回|回复)'
+  - '(?:输出|返回)[^\n]{0,8}(?:格式|要求|契约|约束|字段|JSON|json)'
+  - '(?:格式|字段|输出)[^\n]{0,8}(?:要求|清单|约束|契约)'
+  - '(?im)^\s*(?:output|response|reply|answer)\s*[:：]\s*[\[{{]'
 
 entity_patterns: []
 spec_query_terms:

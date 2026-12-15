@@ -85,7 +85,6 @@ def _process_document_async_sync(task_id: str, tenant_id: str, file_path: str,
         status = result.get("status", "unknown")
 
         if status == "already_imported":
-            from pathlib import Path
             try:
                 Path(file_path).unlink(missing_ok=True)
             except Exception:
@@ -124,6 +123,15 @@ def _process_document_async_sync(task_id: str, tenant_id: str, file_path: str,
         logger.info(f"[UPLOAD_TASK] Document processing complete: task={task_id}, doc={doc_id}, status={status}")
     except Exception as e:
         logger.error(f"[UPLOAD_TASK] Document processing failed: task={task_id}, error={e}", exc_info=True)
+        # The upload already landed on disk. A failed ingest has no document
+        # row for the delete API to find, so leaving the file creates an
+        # unreachable orphan that counts against the tenant's storage quota.
+        try:
+            Path(file_path).unlink(missing_ok=True)
+        except Exception as cleanup_error:
+            logger.warning(
+                f"[UPLOAD_TASK] Failed to remove file for failed task={task_id}: {cleanup_error}"
+            )
         _update_task(
             task_id,
             status="failed",
@@ -374,7 +382,7 @@ def _hard_delete_documents(ctx, doc_ids: list[str]) -> dict:
     db = get_tenant_metadata_db(ctx.tenant_id)
     vector_db = get_tenant_vector_db(ctx.tenant_id)
 
-    deleted, failed = [], []
+    deleted, failed, vector_cleanup_failed = [], [], []
     for doc_id in doc_ids:
         success = db.delete_document(doc_id, delete_files=True)
         if not success:
@@ -383,6 +391,7 @@ def _hard_delete_documents(ctx, doc_ids: list[str]) -> dict:
         vector_cleaned = vector_db.delete_doc_vectors(doc_id)
         if not vector_cleaned:
             logger.warning(f"[DELETE] Document metadata deleted, but vector cleanup failed: {doc_id}")
+            vector_cleanup_failed.append(doc_id)
         try:
             db.log_audit(
                 action="document_delete",
@@ -396,9 +405,10 @@ def _hard_delete_documents(ctx, doc_ids: list[str]) -> dict:
         deleted.append(doc_id)
 
     return {
-        "success": not failed,
+        "success": not failed and not vector_cleanup_failed,
         "deleted": deleted,
         "failed": failed,
+        "vector_cleanup_failed": vector_cleanup_failed,
         "deleted_count": len(deleted),
         "failed_count": len(failed),
     }

@@ -45,6 +45,26 @@ def _require_admin():
         raise HTTPException(status_code=403, detail="Admin privileges required")
 
 
+def _ensure_personal_tenant(tenant_mgr, target_tenant_id: str, username: str):
+    """Ensure a demoted/re-created user's personal tenant exists and is active."""
+    existing_tenant = tenant_mgr.get_tenant(target_tenant_id)
+    if not existing_tenant:
+        try:
+            tenant_mgr.create_tenant(
+                name=f"{username}'s personal space",
+                description=f"Independent document space for user {username}",
+                tenant_id=target_tenant_id,
+                storage_quota_mb=5120
+            )
+        except ValueError as e:
+            # Duplicate is benign (race); every other failure would leave the
+            # account pointing at a tenant that cannot authenticate.
+            if "already exists" not in str(e):
+                raise
+    elif existing_tenant.status != "active":
+        tenant_mgr.reactivate_tenant(target_tenant_id)
+
+
 @router.post("/tenants")
 async def create_tenant(req: CreateTenantRequest):
     """Create new tenant (supports custom tenant_id)"""
@@ -220,27 +240,7 @@ async def create_user(req: CreateUserRequest):
                     raise HTTPException(status_code=400, detail=str(e))
 
             # Ensure tenant exists
-            existing_tenant = tenant_mgr.get_tenant(target_tenant_id)
-            if not existing_tenant:
-                try:
-                    tenant_mgr.create_tenant(
-                        name=f"{username}'s personal space",
-                        description=f"Independent document space for user {username}",
-                        tenant_id=target_tenant_id,
-                        storage_quota_mb=5120
-                    )
-                except ValueError as e:
-                    # Only "already exists" may be swallowed here. Any other
-                    # ValueError means the tenant could not be created, and
-                    # continuing would write a user row whose tenant does not
-                    # exist — an account that exists but can never authenticate.
-                    if "already exists" not in str(e):
-                        raise HTTPException(status_code=400, detail=str(e))
-            elif existing_tenant.status != "active":
-                # Tenant record exists but is unusable (soft-deleted): reactivate
-                # it so the recreated user's API key works immediately instead of
-                # every request returning 403 "Tenant not found or inactive".
-                tenant_mgr.reactivate_tenant(target_tenant_id)
+            _ensure_personal_tenant(tenant_mgr, target_tenant_id, username)
 
         try:
             user = auth.create_user(
@@ -344,9 +344,14 @@ async def update_user(user_id: str, req: UpdateUserRequest):
         if req.role == "admin":
             updates["tenant_id"] = "admin"
         elif user.tenant_id == "admin":
-            # Demoting an admin: it cannot stay in the admin tenant.
+            # Demoting an admin: it cannot stay in the admin tenant. The
+            # personal tenant must also exist and be active, otherwise the
+            # account authenticates successfully and then gets 403 forever.
             try:
-                updates["tenant_id"] = user_tenant_id(user.username)
+                target_tenant_id = user_tenant_id(user.username)
+                tenant_mgr = get_tenant_manager()
+                _ensure_personal_tenant(tenant_mgr, target_tenant_id, user.username)
+                updates["tenant_id"] = target_tenant_id
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e))
     if req.email is not None:

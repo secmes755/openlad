@@ -98,9 +98,14 @@ def test_a_model_named_in_the_query_is_forced_into_the_target_set(monkeypatch):
     assert result["total_results"] == 0
 
 
-def test_the_search_stops_at_the_first_document_that_answers(monkeypatch):
-    """One product model is answered by one document; the rest of its group is skipped."""
-    docs = [_doc("d1", "AB1234 Datasheet"), _doc("d2", "AB1234 Manual"), _doc("d3", "AB1234 Guide")]
+def test_every_selected_document_is_searched(monkeypatch):
+    """Selected documents must all be queried, including generic-title docs.
+
+    Grouping every non-model title into one bucket and stopping at the first
+    answer dropped evidence from the rest of a comparison.
+    """
+    docs = [_doc("d1", "AB1234 Datasheet"), _doc("d2", "AB1234 Manual"),
+            _doc("d3", "Company Profile")]
     agent = _agent({"documents": docs}, json_reply={"target_docs": docs})
 
     answers = {"d1": False, "d2": True, "d3": True}
@@ -112,9 +117,11 @@ def test_the_search_stops_at_the_first_document_that_answers(monkeypatch):
 
     monkeypatch.setattr(agent, "_query_single_document", query_single)
 
-    agent.retrieve("compare the interfaces")
+    result = agent.retrieve("compare the interfaces")
 
-    assert searched == ["d1", "d2"], "the group must stop once a document answers"
+    assert searched == ["d1", "d2", "d3"], "every selected document must be searched"
+    assert "answer from d2" in result["context"]
+    assert "answer from d3" in result["context"]
 
 
 # ── result shapes ────────────────────────────────────────────────────────────

@@ -5,6 +5,7 @@ import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
+from string import Template
 from typing import Any, Optional
 
 import yaml
@@ -572,6 +573,51 @@ def get_generic_ingestion_rules() -> dict:
     except Exception as exc:
         logger.warning(f"Generic ingestion rules unavailable: {exc}")
         return {}
+
+
+def get_generic_retrieval_rules() -> dict:
+    """Return the generic base pack's retrieval rules.
+
+    Core mechanisms read language- or domain-neutral patterns from this single
+    entry point; the base pack supplies token shapes, word lists and wording.
+    """
+    try:
+        registry = get_plugin_registry()
+        pack = registry.get_generic()
+        if pack is None:
+            return {}
+        retrieval = getattr(pack, 'retrieval', None)
+        get_rules = getattr(retrieval, 'get_retrieval_rules', None)
+        rules = get_rules() if callable(get_rules) else {}
+        return rules if isinstance(rules, dict) else {}
+    except Exception as exc:
+        logger.warning(f"Generic retrieval rules unavailable: {exc}")
+        return {}
+
+
+def get_generic_retrieval_prompts() -> dict[str, str]:
+    """Return prompt templates from the generic base retrieval pack."""
+    try:
+        registry = get_plugin_registry()
+        pack = registry.get_generic()
+        if pack is None:
+            return {}
+        retrieval = getattr(pack, 'retrieval', None)
+        get_prompts = getattr(retrieval, 'get_retrieval_prompts', None)
+        prompts = get_prompts() if callable(get_prompts) else {}
+        return prompts if isinstance(prompts, dict) else {}
+    except Exception as exc:
+        logger.warning(f"Generic retrieval prompts unavailable: {exc}")
+        return {}
+
+
+def render_pack_prompt(prompt_key: str, **values) -> str:
+    """Render a prompt template owned by the generic base pack."""
+    template = get_generic_retrieval_prompts().get(prompt_key, "")
+    if not isinstance(template, str) or not template:
+        logger.warning(f"[PLUGIN] missing generic retrieval prompt: {prompt_key}")
+        return ""
+    return Template(template).safe_substitute(**values)
 
 
 def get_generic_ingestion_prompts() -> dict[str, str]:

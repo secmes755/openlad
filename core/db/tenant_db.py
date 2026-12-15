@@ -15,11 +15,6 @@ from ..config import settings
 
 logger = logging.getLogger(__name__)
 
-# CJK Unified Ideographs Basic Block (Unicode U+4E00 ~ U+9FFF)
-# Covers the vast majority of common Chinese characters; used to distinguish continuous Chinese character strings from English/digits/symbols
-CJK_START = '\u4e00'  # U+4E00 (CJK start)
-CJK_END = '\u9fff'
-
 # A dotted numeral is one reference, not its separate digits: "3.4.5" means
 # clause 3.4.5, and "6.5" means six point five. The query sanitiser strips
 # every non-word character, so without protection these become "3 4 5" and
@@ -653,30 +648,57 @@ class TenantMetadataDB:
 
         protected_query = CLAUSE_NUMBER_RE.sub(_hold_number, query)
 
-        clean_query = re.sub(rf'[^\w\s{CJK_START}-{CJK_END}]', ' ', protected_query)
+        # Tokenisation grammar comes from the generic pack so language-specific
+        # word shapes stay out of core. Fall back to Unicode-aware stripping and
+        # whitespace splitting when no pack is installed.
+        from ..plugins import get_generic_retrieval_rules
+        fts_rules = (get_generic_retrieval_rules().get("fts") or {})
+        strip_pattern = fts_rules.get("strip_pattern") or r'[^\w\s]'
+        clean_query = re.sub(strip_pattern, ' ', protected_query)
         clean_query = re.sub(r'\s+', ' ', clean_query).strip()
         if not clean_query:
             return []
         for key, value in held_numbers.items():
             clean_query = clean_query.replace(key, value)
-        cjk_range = f"{CJK_START}-{CJK_END}"
-        clean_query = re.sub(rf'([{cjk_range}])([A-Za-z0-9])', r'\1 \2', clean_query)
-        clean_query = re.sub(rf'([A-Za-z0-9])([{cjk_range}])', r'\1 \2', clean_query)
+        for rule in fts_rules.get("word_break_rules", []) or []:
+            pattern = rule.get("pattern") if isinstance(rule, dict) else None
+            replacement = rule.get("replacement", "") if isinstance(rule, dict) else ""
+            if pattern:
+                try:
+                    clean_query = re.sub(pattern, replacement, clean_query)
+                except re.error as exc:
+                    logger.warning(f"[FTS] invalid pack word break rule: {exc}")
         clean_query = re.sub(r'\s+', ' ', clean_query).strip()
 
         tokens = clean_query.split()
 
         expanded_tokens = []
+        split_rules = []
+        for rule in fts_rules.get("token_split_rules", []) or []:
+            if not isinstance(rule, dict):
+                continue
+            pattern = rule.get("pattern")
+            try:
+                size = int(rule.get("size", 2))
+            except (TypeError, ValueError):
+                continue
+            if not pattern or size < 2:
+                continue
+            try:
+                split_rules.append((re.compile(pattern), size))
+            except re.error as exc:
+                logger.warning(f"[FTS] invalid pack token split rule: {exc}")
         for t in tokens:
-            if len(t) >= 4 and all(CJK_START <= c <= CJK_END for c in t):
-                # Split Chinese strings of 4+ characters into 2-character bigrams
-                # (overlapping: ABCD -> AB, BC, CD) for LIKE fallback search
-                for i in range(len(t) - 1):
-                    expanded_tokens.append(t[i:i+2])
-            elif len(t) == 3 and all(CJK_START <= c <= CJK_END for c in t):
-                # 3-character words: split into first 2 chars and last 2 chars (overlapping)
-                expanded_tokens.append(t[0:2])
-                expanded_tokens.append(t[1:3])
+            matched_size = None
+            for pattern, size in split_rules:
+                if pattern.match(t):
+                    matched_size = size
+                    break
+            if matched_size and len(t) >= matched_size:
+                # Overlapping slices (e.g. width 2) are the fallback search
+                # units for scripts whose words carry no whitespace.
+                for i in range(len(t) - matched_size + 1):
+                    expanded_tokens.append(t[i:i + matched_size])
             else:
                 expanded_tokens.append(t)
         tokens = expanded_tokens
@@ -1163,7 +1185,8 @@ class TenantVectorDB:
         return len(rows)
 
     def search_l2_chunks(self, query_embedding: list[float], limit: int = 20,
-                         doc_id_filter: set[str] = None, min_score: float = 0.35) -> list[dict]:
+                         doc_id_filter: set[str] | None = None,
+                         min_score: float = 0.35) -> list[dict]:
         """Chunk-level semantic search, returns page_id-level aggregated results (multiple chunks in the same page take the highest score)"""
         try:
             conn = sqlite3.connect(self.vec_db_path)

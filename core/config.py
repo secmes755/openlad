@@ -181,8 +181,34 @@ CLASSIFICATION_CONFIDENCE_FLOOR = float(
 # =============================================================================
 # Context Window Configuration
 # =============================================================================
+def _compute_synthesis_budgets(llm_max_tokens: int) -> tuple[int, int, int]:
+    """Derive prompt/evidence budgets from the deployed per-slot window.
+
+    Prompt, evidence and reserved output share one context window. Hard-coding
+    the character limits for one deployment silently threw away extra capacity
+    when a larger-context model was served. The prompt-overhead allowance stays
+    bounded, while the evidence budget grows with the window.
+    """
+    output_tokens = 4096
+    ratio = 0.7
+    protocol_reserve = 512
+    overhead_allowance = 10000
+    safe_chars = max(
+        0,
+        int((max(1, llm_max_tokens) - output_tokens) * ratio) - protocol_reserve,
+    )
+    overhead = min(overhead_allowance, max(0, safe_chars - 1000))
+    evidence_budget = max(0, safe_chars - overhead)
+    return safe_chars, overhead, evidence_budget
+
+
+_llm_max_tokens = int(os.getenv("OPENLAD_LLM_MAX_TOKENS", "32768"))
+_synthesis_safe_chars, _synthesis_prompt_overhead_chars, _synthesis_context_budget = (
+    _compute_synthesis_budgets(_llm_max_tokens)
+)
+
 CONTEXT_CONFIG = {
-    "llm_max_tokens": int(os.getenv("OPENLAD_LLM_MAX_TOKENS", "32768")),  # Per-slot context window
+    "llm_max_tokens": _llm_max_tokens,  # Per-slot context window
     "token_to_char_ratio": 0.7,
     "phase1_coarse_topk": 100,
     "phase2_max_chars": 60000,
@@ -196,16 +222,15 @@ CONTEXT_CONFIG = {
     # Chat protocol bytes are small but must not be spent on document content.
     "prompt_protocol_reserve_chars": 512,
     # Maximum prompt chars after reserving synthesis_max_tokens for the answer:
-    # int((32768 - 4096) * 0.7) - 512 = 19558.
-    "synthesis_safe_chars": 19558,
+    # int((llm_max_tokens - 4096) * 0.7) - 512.
+    "synthesis_safe_chars": _synthesis_safe_chars,
     # Normal prompt overhead (system instruction, pack rules, question, labels).
     # The synthesizer also measures the actual prompt and shrinks the context if
     # a pack exceeds this estimate; this is a retrieval budget, not a guarantee.
-    "synthesis_prompt_overhead_chars": 10000,
-    # 9000 + 10000 <= 19558. Leaving headroom avoids the previous behaviour
-    # where retrieval alone consumed the whole window and the model client had
-    # to cut evidence after the prompt had already been assembled.
-    "synthesis_context_budget": 9000,
+    "synthesis_prompt_overhead_chars": _synthesis_prompt_overhead_chars,
+    # Evidence budget fills the remainder of the safe prompt window after the
+    # bounded overhead allowance, so larger deployed windows are usable.
+    "synthesis_context_budget": _synthesis_context_budget,
     # Map-Reduce trigger: context exceeding this goes through chunked extraction
     # DISABLED: Map-Reduce causes 3-4x latency increase with minimal quality gain.
     # Context is truncated instead, which preserves the most relevant leading content.
@@ -359,12 +384,7 @@ CONTEXT_CONFIG = {
     # ── Low-value section indicators (generic document metadata pages) ──
     # These are cross-language generic patterns for cover/TOC/copyright pages
     # Industry-specific low-value sections should be defined in industry package rules.yaml
-    "low_value_section_indicators": [
-        "copyright", "revision history", "table of content",
-        "figure index", "table index", "warranty disclaimer",
-        "acknowledgment", "preface", "foreword",
-        "page visual analysis",
-    ],
+    "low_value_section_indicators": [],
     # FIX: VLM-generated page descriptions are AI hallucination risk (e.g. a VLM
     # miscounted FCBGA636L as 560 solder balls on a package drawing). Penalize
     # these pages heavily so authoritative text pages (Features) outrank them.
@@ -449,8 +469,9 @@ AGENTIC_CONFIG = {
     "answer_min_length": 100,
     "catalog_json_max": 4000,
     "summary_max_tokens": 4000,
-    # Key terms for catalog chapter prioritization (generic English terms only; no language-specific hardcoding)
-    "catalog_key_terms": ['feature', 'overview', 'specification', 'introduction'],
+    # Key terms for catalog chapter prioritization come from the generic pack
+    # (`agentic_catalog_key_terms`); config remains an optional extension point.
+    "catalog_key_terms": [],
     # Keywords for comparison detection (language-agnostic)
 }
 

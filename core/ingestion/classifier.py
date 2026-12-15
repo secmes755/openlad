@@ -49,8 +49,15 @@ class DocumentClassifier:
         """
         registry = get_plugin_registry()
         plugins = registry.list_plugins()
+        labels = get_generic_ingestion_rules().get("classification_prompt_labels", {}) or {}
+        title_label = labels.get("title", "")
+        desc_label = labels.get("description", "")
+        sub_label = labels.get("subcategory", "")
+        subsub_label = labels.get("sub_subcategory", "")
+        examples_label = labels.get("typical_examples", "")
+        accepts_label = labels.get("also_accepts", "")
 
-        lines = ["Document classification taxonomy:"]
+        lines = [title_label]
         for pid, info in plugins.items():
             taxonomy = info.get("taxonomy", {})
             mapping = [str(c).strip() for c in (info.get("categories") or []) if str(c).strip()]
@@ -60,32 +67,36 @@ class DocumentClassifier:
             desc = taxonomy.get("description", "")
             lines.append(f"\n【{l1}】")
             if desc:
-                lines.append(f"  Description: {desc}")
+                lines.append(f"  {desc_label} {desc}")
             for l2_item in taxonomy.get("level2", []):
                 if isinstance(l2_item, dict):
                     l2_name = l2_item.get("name", "")
                     l3_list = l2_item.get("level3", [])
                     examples = l2_item.get("examples", [])
-                    lines.append(f"  Subcategory: {l2_name}")
+                    lines.append(f"  {sub_label} {l2_name}")
                     if l3_list:
-                        lines.append(f"    Sub-subcategory: {', '.join(l3_list)}")
+                        lines.append(f"    {subsub_label} {', '.join(l3_list)}")
                     if examples:
-                        lines.append(f"    Typical examples: {', '.join(examples[:5])}")
+                        lines.append(f"    {examples_label} {', '.join(examples[:5])}")
                 else:
-                    lines.append(f"  Subcategory: {l2_item}")
+                    lines.append(f"  {sub_label} {l2_item}")
             if mapping:
-                lines.append(f"  Also accepts: {', '.join(mapping)}")
+                lines.append(f"  {accepts_label} {', '.join(mapping)}")
 
         if len(lines) == 1:
-            lines.append("\n【General Documents】")
-            lines.append("  Subcategories: Report, Manual, Contract, Paper, Announcement, Other")
-            lines.append("\n【Sub-subcategory】Company/institution name or specific topic (extracted from document content)")
+            fallback_l1 = labels.get("fallback_level1", "")
+            fallback_l2 = labels.get("fallback_level2", "")
+            fallback_sub = labels.get("fallback_subcategory", "")
+            if fallback_l1:
+                lines.append(f"\n【{fallback_l1}】")
+            if fallback_l2:
+                lines.append(f"  {sub_label} {fallback_l2}")
+            if fallback_sub:
+                lines.append(f"\n【{subsub_label.strip(':： ')}】{fallback_sub}")
 
-        lines.append(
-            "\nIf the document does not fit any category above, do NOT pick the "
-            "closest one: return empty strings for all three levels and a "
-            "confidence below 0.5."
-        )
+        not_fit = labels.get("not_fit_instruction", "")
+        if not_fit:
+            lines.append("\n" + not_fit)
         return "\n".join(lines)
 
     def classify(self, filename: str, title: str, content_sample: str,

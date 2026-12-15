@@ -44,21 +44,25 @@ def extract_search_keywords(text: str, max_terms: int = 64) -> list[str]:
 def needs_search_ngrams(keywords: list[str]) -> bool:
     """True when the base keywords alone cannot be searched by an FTS index.
 
-    Chinese is written without spaces, so a question such as
-    "在美的集团的公司中文名称是什么" yields one 19-character "word". No index
-    matches that; the substring n-grams are what make it findable, which is why
-    the mechanism exists. When the extractor already produced short, searchable
-    terms, the same substring explosion only competes for the term budget, so it
-    is not generated.
+    A pack declares (via ``search_ngram_rules[].trigger_pattern``) what an
+    unsearchable keyword looks like — for example a long unspaced sentence in a
+    script that does not delimit words. Core only applies the declared shape;
+    without a trigger rule the broadening stays disabled.
     """
     if not keywords:
         return False
-    for term in keywords:
-        if len(term) <= 4:
-            return False
-        if not all('\u4e00' <= ch <= '\u9fff' for ch in term):
-            return False
-    return True
+    from .plugins import get_generic_search_ngram_rules
+    triggers = []
+    for rule in get_generic_search_ngram_rules():
+        pattern = rule.get("trigger_pattern")
+        if isinstance(pattern, str) and pattern:
+            try:
+                triggers.append(re.compile(pattern))
+            except re.error:
+                continue
+    if not triggers:
+        return False
+    return all(any(p.fullmatch(term) for p in triggers) for term in keywords)
 
 
 def split_search_keywords(text: str, max_terms: int = 64) -> tuple[list[str], list[str]]:
