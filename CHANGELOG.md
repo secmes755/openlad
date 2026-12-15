@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-15
+
+### Fixed
+
+- Numeric-only queries now reach chunk FTS, chapter selections resolve by
+  index, and document rebuilds clear stale vectors.
+- Failed uploads clean up stored files, failed vector cleanup is reported,
+  and demoted administrators receive an active personal tenant.
+- The agentic retrieval path uses the tenant vector store, searches all
+  selected documents, and enforces catalog chapter limits.
+- Synthesis prompt and evidence budgets derive from the configured context
+  window instead of fixed deployment values.
+
+### Changed
+
+- Token grammar, prompt templates, output-contract patterns, and ingestion
+  classification labels are supplied by industry packs, keeping Core free
+  of language and domain vocabulary.
+
 ## [0.5.4] - 2026-12-11
 
 ### Fixed
