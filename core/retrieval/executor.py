@@ -696,6 +696,9 @@ class RetrievalExecutor:
             key = (fts_result.doc_id, fts_result.page_num)
             evidence = remaining.pop(key, fts_result)
             evidence.score = max(evidence.score, direct_score)
+            if isinstance(fts_result.extra_data, dict) and fts_result.extra_data:
+                evidence.extra_data = {
+                    **(evidence.extra_data or {}), **fts_result.extra_data}
             merged.append(evidence)
         merged.extend(remaining.values())
         return merged
@@ -955,6 +958,7 @@ Output only JSON, no explanation."""
         results = []
         selected_chapters = []
 
+        pages_for_doc = self.metadata_db.get_document_pages(doc_id) or []
         for idx in selected_indices:
             if idx < 0 or idx >= len(chapter_list):
                 continue
@@ -966,13 +970,9 @@ Output only JSON, no explanation."""
             section_title = ch.get("section_title", "")
             selected_chapters.append(section_title)
 
-            # Get all pages within the chapter range
-            pages = self.metadata_db.get_document_pages(doc_id)
-            chapter_pages = []
-            for page in pages:
-                pn = page.get("page_num", 0)
-                if start_page <= pn <= end_page:
-                    chapter_pages.append(page)
+            # Load pages once per document, not once per selected chapter.
+            chapter_pages = [p for p in pages_for_doc
+                             if start_page <= p.get("page_num", 0) <= end_page]
 
             # Don't limit pages per chapter, let merger handle truncation
             # LLM already selected this chapter, indicating it considers the entire chapter relevant
@@ -1126,7 +1126,45 @@ Output only JSON, no explanation."""
                     page_image_path=page.get("page_image_path")
                 ))
 
-        return results
+        from .evidence import exact_page_candidates, rank_exact_pages
+        cfg = settings.CONTEXT_CONFIG
+        existing_pages = {r.page_num for r in results}
+        extra_pages = exact_page_candidates(
+            query, self.metadata_db, doc_id,
+            max_pages=max(4, int(cfg.get("direct_evidence_pin_pages", 4))))
+        if extra_pages:
+            all_pages = (
+                self.metadata_db.get_document_pages(doc_id)
+                if self.metadata_db else []
+            ) or []
+            pages_by_num = {
+                page.get("page_num"): page for page in all_pages
+            }
+            for page_num in extra_pages:
+                if page_num in existing_pages:
+                    continue
+                page = pages_by_num.get(page_num)
+                if not page:
+                    continue
+                results.append(SearchResult(
+                    doc_id=doc_id,
+                    page_id=int(page.get("id") or 0),
+                    page_num=page_num,
+                    score=5.0,
+                    content=page.get("raw_text", ""),
+                    section_title=page.get("section_title", ""),
+                    filename=doc.get("filename", "") if doc else "",
+                    title=doc.get("title", "") if doc else "",
+                    text_source=page.get("text_source", "direct_extract"),
+                    page_image_path=page.get("page_image_path") or "",
+                ))
+                existing_pages.add(page_num)
+        results = rank_exact_pages(query, results, self.metadata_db, doc_id)
+        pin_count = int(cfg.get("direct_evidence_pin_pages", 4))
+        for result in results[:pin_count]:
+            if (result.extra_data or {}).get("query_term_coverage", 0) > 0:
+                result.extra_data["direct_evidence"] = True
+        return results[:max(10, pin_count)]
 
     def _fulltext_retrieve(self, doc_filter: list[str], query: str = None,
                             max_context_quota: int = None, original_query: str = None,

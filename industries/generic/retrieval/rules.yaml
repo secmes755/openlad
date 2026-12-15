@@ -93,6 +93,7 @@ query_expansion:
 # expressions and deduplicates the matches; it carries no script-specific ranges.
 keyword_patterns:
   - '[\u4e00-\u9fff]{2,}'
+  - '[A-Za-z][A-Za-z0-9_-]*\.[A-Za-z0-9_-]+'
   - '[A-Za-z][A-Za-z0-9_-]+'
   - '\d[\d,]*\.?\d*'
 short_doc_filter_pattern: '^[\u4e00-\u9fff]{2}$'

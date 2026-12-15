@@ -11,6 +11,7 @@ from ..config import settings
 from ..db.tenant_db import get_tenant_metadata_db, get_tenant_vector_db
 from ..models.client import EmbeddingError, get_model_client
 from ..text_keywords import extract_keywords, extract_search_keywords, split_search_keywords
+from .evidence import evidence_priority
 from .router import IntentType, QueryPlan
 from .truncation import MARKER, mark_truncated, truncate_to_fit
 
@@ -1632,9 +1633,7 @@ class SegmentMerger:
                         logger.debug(f"[MERGER] pack boost {list(matched)}: "
                                      f"page={r.page_num} x{factor:.2f}")
 
-            doc_results.sort(key=lambda x: x.score, reverse=True)
-
-            # Filter low-score results (after boost/penalty). The floor scales
+            doc_results.sort(key=lambda x: (evidence_priority(x), -x.score))
             # with the best score on this path: a fused-rank path and a raw FTS
             # path do not share a score scale, so an absolute floor would erase
             # every page of the former.
@@ -1643,7 +1642,10 @@ class SegmentMerger:
             relative_floor = best_score * ratio if ratio else 0.0
             floor = cfg.get("merger_min_score_threshold", 0.15)
             min_score_threshold = relative_floor if best_score < floor else max(floor, relative_floor)
-            filtered_doc_results = [r for r in doc_results if r.score >= min_score_threshold]
+            filtered_doc_results = [
+                r for r in doc_results
+                if r.score >= min_score_threshold or evidence_priority(r) == 0
+            ]
             if not filtered_doc_results:
                 filtered_doc_results = doc_results[:5]
             doc_results = filtered_doc_results
@@ -1691,7 +1693,7 @@ class SegmentMerger:
                         logger.warning(f"[MERGER] VLM-description page penalty: doc={r.doc_id} page={r.page_num} title={r.section_title} score={old_score:.2f} -> {r.score:.2f}")
 
             # Re-sort (after penalty)
-            doc_results.sort(key=lambda x: x.score, reverse=True)
+            doc_results.sort(key=lambda x: (evidence_priority(x), -x.score))
 
             if not doc_results:
                 continue
@@ -1737,6 +1739,8 @@ class SegmentMerger:
 
             included_pages = []
             doc_chars_used = 0
+            direct_count = sum(
+                1 for r in doc_results if evidence_priority(r) == 0)
             for result in doc_results:
                 # FIX: Format-enhance plain-text lists in chapters like Block Diagram / System Bus Tree
                 # Guard: some pages may have no extracted text (e.g., scanned/image-only pages),
@@ -1761,6 +1765,16 @@ class SegmentMerger:
                                       int(max_per_doc * cfg.get("merger_single_page_cap_fraction", 0.33)))
                 if max_content_len > single_page_cap:
                     max_content_len = single_page_cap
+                if direct_count > 1 and evidence_priority(result) == 0:
+                    # Give every direct-evidence page a fair share so a huge
+                    # dense table cannot consume the budget and drop the clean
+                    # page containing the actual field/row.
+                    direct_cap = max(
+                        1200,
+                        int(max_per_doc * cfg.get("merger_direct_page_fraction", 0.6)
+                            / direct_count),
+                    )
+                    max_content_len = min(max_content_len, direct_cap)
 
                 if len(content) > max_content_len:
                     # FIX: When truncating, prioritize preserving paragraphs containing query keywords

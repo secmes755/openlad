@@ -362,6 +362,9 @@ CONTEXT_CONFIG = {
     # pages (10.0), but remain below rare-identifier rescue. This prevents the
     # broad chapter context from pushing the exact evidence out of the merger.
     "chapter_direct_evidence_score": 20.0,
+    # Exact-search pages pinned ahead of broad chapter recall; bounded so
+    # incidental FTS hits cannot crowd out the rest of the context.
+    "direct_evidence_pin_pages": 4,
     # ── Hybrid vector recall v2 (conservative) ──
     # Historical constraint: early experiments showed raw vector recall was LESS
     # accurate than FTS for exact-lookup, so vector was demoted to a fallback-only

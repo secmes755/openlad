@@ -14,6 +14,7 @@ from ..db.tenant_db import get_tenant_metadata_db
 from ..models.client import get_model_client
 from ..plugins import render_pack_prompt
 from ..text_keywords import extract_keywords
+from .evidence import query_named_document_ids
 
 logger = logging.getLogger(__name__)
 
@@ -194,14 +195,32 @@ class QueryPlanner:
                 logger.info(f"[PHASE-1] Conversation-aware enrichment: '{history_rewritten}'")
                 chat_history = (chat_history or "") + f"\nAssistant query interpretation: {history_rewritten}\n"
 
+        all_docs = self._list_retrievable_documents()
+        named_ids = query_named_document_ids(
+            query, all_docs, self._all_entity_stopwords(), self.DOC_FILTER_CAP)
+        if not named_ids and chat_history:
+            # A pronoun-only follow-up inherits the documents named in recent
+            # turns unless this question explicitly names a new document.
+            named_ids = query_named_document_ids(
+                chat_history, all_docs, self._all_entity_stopwords(),
+                self.DOC_FILTER_CAP)
+
         routed_category = self._route_category(query, chat_history)
         if not routed_category:
             logger.warning("[PHASE-1] Category routing failed, falling back to full-document retrieval")
-            return self._fallback_plan(query)
+            fallback = self._fallback_plan(query)
+            return self._apply_doc_scope(fallback, named_ids)
 
         coarse_result = self._coarse_filter(query, routed_category, chat_history)
-        candidate_ids = coarse_result[0] if isinstance(coarse_result, tuple) else coarse_result
+        coarse_ids = coarse_result[0] if isinstance(coarse_result, tuple) else coarse_result
         time_range = coarse_result[1] if isinstance(coarse_result, tuple) and len(coarse_result) > 1 else {}
+        if named_ids:
+            # Explicitly named documents define the search scope. Coarse-filter
+            # neighbours (another datasheet, the vendor overview) dilute context
+            # and can push the exact evidence out of the synthesis budget.
+            candidate_ids = list(named_ids)
+        else:
+            candidate_ids = list(coarse_ids or [])
 
         # Report-epoch scoping: when the query pins a year to a report noun
         # ("<year> <report noun>"), drop same-entity documents of other epochs — a
@@ -221,19 +240,11 @@ class QueryPlanner:
                 logger.warning("[PHASE-1] Coarse filter found no candidates, falling back to single retrieval")
             fallback = self._fallback_plan(query)
             fallback["time_range"] = time_range or {}
-            return fallback
+            return self._apply_doc_scope(fallback, candidate_ids)
 
         plan = self._fine_plan(query, candidate_ids, chat_history, time_range)
         plan["routed_category"] = routed_category
-        # FIX: Merge all coarse-filter candidate documents into each step's doc_filter
-        # to prevent the fine_plan LLM from missing important documents (e.g., User Manual)
-        for step in plan.get("steps", []):
-            step_df = step.get("doc_filter") or []
-            # Merge candidate_ids, deduplicate while preserving order
-            merged = list(dict.fromkeys(step_df + candidate_ids))
-            if len(merged) > len(step_df):
-                step["doc_filter"] = merged[:self.DOC_FILTER_CAP]  # Cap to avoid oversized filters
-                logger.info(f"[PHASE-1] Merged doc_filter: {len(step_df)} -> {len(merged)} documents")
+        plan = self._apply_doc_scope(plan, candidate_ids)
         self._log_plan(plan)
         return plan
 
@@ -255,14 +266,36 @@ class QueryPlanner:
             if not categories:
                 return "general"
 
+            # Documents explicitly named in the query determine the pack scope.
+            # The tenant-wide majority is not evidence about this query: a
+            # semiconductor document in a finance-heavy tenant must not inherit
+            # the finance pack merely because finance documents are more numerous.
+            named_ids = query_named_document_ids(
+                query, all_docs, self._all_entity_stopwords(), self.DOC_FILTER_CAP)
+            if not named_ids and chat_history:
+                named_ids = query_named_document_ids(
+                    chat_history, all_docs, self._all_entity_stopwords(),
+                    self.DOC_FILTER_CAP)
+            if named_ids:
+                named_categories = {}
+                named_set = set(named_ids)
+                for doc in all_docs:
+                    if doc.get("id") in named_set:
+                        cat = _routing_category(doc)
+                        named_categories[cat] = named_categories.get(cat, 0) + 1
+                if named_categories:
+                    return max(named_categories,
+                               key=lambda category: named_categories[category])
+
             # Simple keyword matching of category names in the query
             query_lower = query.lower()
             for cat in sorted(categories.keys(), key=lambda c: categories[c], reverse=True):
                 if cat.lower() in query_lower:
                     return cat
 
-            # Return the category with the most documents
-            return max(categories, key=categories.get)
+            # No document or category in the query: do not leak the tenant's
+            # dominant category into an unrelated question.
+            return "general"
         except Exception as e:
             logger.warning(f"[PHASE-1] Category routing failed: {e}")
             return "general"
@@ -588,6 +621,20 @@ class QueryPlanner:
             if plan.get("strategy") == "fulltext_retrieve":
                 plan["strategy"] = "single_retrieve"
 
+        return plan
+
+    def _apply_doc_scope(self, plan: dict, candidate_ids: list[str]) -> dict:
+        """Ensure every retrieval step retains documents required by query scope."""
+        if not candidate_ids:
+            return plan
+        for step in plan.get("steps", []):
+            existing = step.get("doc_filter") or []
+            if not isinstance(existing, list):
+                existing = []
+            merged = list(dict.fromkeys(existing + list(candidate_ids)))
+            if len(merged) > len(existing):
+                step["doc_filter"] = merged[:self.DOC_FILTER_CAP]
+                logger.info(f"[PHASE-1] Merged doc_filter: {len(existing)} -> {len(merged)} documents")
         return plan
 
     def _log_plan(self, plan: dict):
