@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-15
+
+### Added
+
+- Exact-evidence selection ranks pages by pack-tokenized query coverage and
+  keeps the strongest direct evidence pages ahead of broad chapter recall.
+- Named-document scope is preserved for explicit queries and inherited across
+  follow-up turns, without adding language or domain vocabulary to Core.
+
+### Changed
+
+- Query category routing follows explicitly named documents instead of the
+  tenant document-count majority, so mixed-industry tenants select the right
+  retrieval pack.
+- Direct-evidence pages receive a fair share of the context budget, preventing
+  one large table from starving the page that contains the requested field.
+- Pack tokenization recognizes dotted identifiers such as versioned standards.
+
+### Fixed
+
+- Chapter retrieval loads document pages once per request rather than per
+  chapter.
+- Missing evidence metadata no longer breaks the query path.
+
 ## [0.5.5] - 2026-12-15
 
 ### Fixed
